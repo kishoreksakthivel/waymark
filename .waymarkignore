@@ -1,0 +1,11 @@
+# Waymark default ignore patterns
+.git/
+.waymark/
+__pycache__/
+*.py[cod]
+node_modules/
+target/
+.venv/
+venv/
+.DS_Store
+Thumbs.db
