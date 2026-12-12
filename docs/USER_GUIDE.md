@@ -1,6 +1,6 @@
-# `waymark` v1.1 User Guide
+# `waymark` v1.2 User Guide
 
-`waymark` is a local-first, zero-dependency Python (`>= 3.10`) execution sandbox, time-travel debugger, token-saving layer, and MCP server for AI coding agents and developers. It intercepts file operations and shell commands, validates them against a workspace capability firewall, records every transition as a content-addressed Merkle snapshot in a SQLite execution DAG, caches deterministic steps for 0 ms replay, and keeps agent context lean via CAS output spooling, error-weighted slicing, Merkle post-mutation deltas, and replay reference deduplication.
+`waymark` is a local-first, zero-dependency Python (`>= 3.10`) execution sandbox, time-travel debugger, token-saving layer, structured observability suite, GitUp-style localhost GUI, and MCP server for AI coding agents and developers. It intercepts file operations and shell commands, validates them against a workspace capability firewall, records every transition as a content-addressed Merkle snapshot in a SQLite execution DAG, caches deterministic steps for 0 ms replay, keeps agent context lean via CAS output spooling, error-weighted slicing, Merkle post-mutation deltas, and replay reference deduplication, and lets you visually explore and rewind workspaces in your browser.
 
 ---
 
@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`git` / `git stash`** | Source control for human-authored commits | Manual commits or coarse stashes | Touches `.git` refs, index, or stash stack | None | None |
 | **Docker / VM Sandbox** | OS-level process & network isolation | Heavy container/image layers | Slow container rebuild or volume reset | Kernel/network isolation | None |
-| **`waymark` v1.1** | Execution DAG, capability firewall & token-saving layer for agent loops | Every tool call (`read`, `write`, `patch`, `delete`, `exec`, `checkpoint`) | O(changed files) atomic restore without touching `.git` | Pre-execution path & command firewall (`.waymark/policy.json`) | 0 ms replay + CAS output spooling, replay reference pointers, & `token_ledger` telemetry |
+| **`waymark` v1.2** | Execution DAG, capability firewall, token-saving layer, & localhost GUI | Every tool call (`read`, `write`, `patch`, `delete`, `exec`, `checkpoint`) | O(changed files) atomic restore without touching `.git` | Pre-execution path & command firewall (`.waymark/policy.json`) | 0 ms replay + CAS output spooling, `event_log`, `waymark metrics`, & GitUp-style browser GUI |
 
 **What `waymark` IS:**
 - An **execution flight recorder** stored completely inside `.waymark/` alongside your project.
@@ -53,7 +53,7 @@ python -m waymark --version
 Expected output:
 
 ```text
-waymark 1.1.0
+waymark 1.2.0
 ```
 
 ### Option B: Offline Editable Install (`waymark` Console Command)
@@ -244,13 +244,13 @@ GC complete:
 All commands accept two global options placed **before** the subcommand:
 
 - `-C <path>`, `--workspace <path>`: Target workspace root (defaults to `.`).
-- `--version`: Print `waymark 1.1.0` and exit.
+- `--version`: Print `waymark 1.2.0` and exit.
 
 ```bash
 waymark -C /path/to/repo status
 ```
 
-> **Note:** Read/history commands (`status`, `log`, `checkout`, `diff`, `branch`, `replay`, `gc`, `stats`) require `.waymark/waymark.db` to already exist and exit with code `1` if the workspace has not been initialized.
+> **Note:** Read/history commands (`status`, `log`, `checkout`, `diff`, `branch`, `replay`, `gc`, `stats`, `metrics`, `logs`) require `.waymark/waymark.db` to already exist and exit with code `1` if the workspace has not been initialized. `waymark ui` can run in any directory and displays an onboarding screen until `waymark init` is run.
 
 ### `waymark init`
 
@@ -343,6 +343,37 @@ Displays token-saving telemetry recorded in SQLite (`token_ledger`), including t
 - **Flags:**
   - `--branch NAME`: Filter telemetry to a specific branch name.
   - `--json`: Emit structured JSON telemetry instead of human-readable text.
+
+### `waymark metrics`
+
+Displays aggregated observability metrics combining token savings (`compression_pct`, `total_est_tokens_saved`), cache replay hit rate and estimated time saved, latency percentiles (`avg_duration_ms`, `p50_duration_ms`, `p95_duration_ms`, plus per-tool `by_tool` breakdown in `--json`), structured `event_log` counts, error rate, and storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `branch_count`, `node_count`).
+
+- **Syntax:** `waymark metrics [--branch NAME] [--json]`
+- **Flags:**
+  - `--branch NAME`: Filter token, latency, and event metrics to a single branch.
+  - `--json`: Emit the complete metrics payload as JSON.
+
+### `waymark logs`
+
+Inspects structured observability events recorded in `event_log` (newest first), including `tool_exec`, `replay_hit`, `policy_block`, `loop_guard`, `checkout`, `branch_create`, `branch_delete`, and `gc`.
+
+- **Syntax:** `waymark logs [--branch NAME] [--type EVENT_TYPE] [--limit N] [--json]`
+- **Flags:**
+  - `--branch NAME`: Filter events to a single branch.
+  - `--type EVENT_TYPE`: Filter by `event_type` (or comma-separated list such as `checkout,gc`).
+  - `--limit N`: Maximum number of recent events to print (default: `50`).
+  - `--json`: Emit `{"ok": true, "events": [...], "count": N}` as JSON.
+
+### `waymark ui`
+
+Launches the zero-dependency localhost GitUp-style web dashboard (`http://127.0.0.1:<port>/?token=<token>`) with real-time Server-Sent Events (SSE) synchronization.
+
+- **Syntax:** `waymark ui [--port PORT] [--host HOST] [--no-open] [--strict-port]`
+- **Flags:**
+  - `--port PORT`: Starting port on `host` (defaults to `ui_port` in `.waymark/config.json` or `8765`). If occupied, automatically increments up to `+20` ports unless `--strict-port` is passed.
+  - `--host HOST`: Local bind address (defaults to `ui_host` in `.waymark/config.json` or `127.0.0.1`).
+  - `--no-open`: Print the tokenized URL without launching a browser window automatically.
+  - `--strict-port`: Fail immediately if `--port` is unavailable instead of auto-incrementing.
 
 ### `waymark mcp`
 
@@ -496,9 +527,15 @@ Whenever a tool output exceeds `effective_spool_chars`:
   "error_window_radius": 5,
   "max_error_window_lines": 15,
   "max_line_chars": 500,
-  "replay_dedup_mode": "reference"
+  "replay_dedup_mode": "reference",
+  "enable_ndjson_log": false,
+  "ui_host": "127.0.0.1",
+  "ui_port": 8765
 }
 ```
+
+- **`enable_ndjson_log` (`false`):** When `true`, appends each recorded event from `event_log` as a single-line UTF-8 JSON object to `.waymark/logs/events.ndjson` (creating `.waymark/logs/` lazily).
+- **`ui_host` (`"127.0.0.1"`) & `ui_port` (`8765`):** Default bind address and port used by `waymark ui` when CLI flags are omitted.
 
 Per-tool and per-command rules in `.waymark/policy.json` can override the spool threshold via `max_output_chars`:
 
@@ -519,6 +556,25 @@ Per-tool and per-command rules in `.waymark/policy.json` can override the spool 
 ```
 
 **Threshold Precedence:** `CapabilityPolicy` rule `max_output_chars` -> `.waymark/config.json` `output_spool_chars` -> `4000`.
+
+---
+
+## 6A. Localhost GitUp-Style GUI & Observability (v1.2)
+
+Start the interactive web UI inside any workspace:
+
+```bash
+waymark ui
+```
+
+`waymark` binds to `127.0.0.1:8765` (auto-incrementing if busy), generates a 32-character per-session CSRF token, prints `http://127.0.0.1:<port>/?token=<token>`, and opens the dashboard in your browser.
+
+- **Interactive Mode vs. Read-Only Lock:** Defaults to **Interactive Mode** so you can click any node to **Restore Workspace Here (Checkout)**, **Start New Experiment From Here (Branch)**, delete inactive branches, or run **Clean Up Disk (GC)**. Click the lock toggle in the top bar at any time to switch to **Read-Only Lock** while observing an autonomous agent.
+- **Live SSE Sync & Concurrency Safety:** The UI stays synced via `/api/events` (`0.5s` SSE updates) and executes mutating operations inside SQLite `BEGIN IMMEDIATE` transactions (`5000 ms` busy timeout). If an MCP agent holds a write lock, the UI returns HTTP `409 Conflict` with a friendly retry notice instead of corrupting workspace files.
+- **Three Views:**
+  1. **Timeline & Graph:** Interactive SVG branch-lane DAG color-coded for Fresh Runs, Cached Replays (`0ms`), Loop Warnings, and Failures, paired with a node inspector that can paginate or load full spooled CAS outputs.
+  2. **Changes & Diffs:** Compare any two checkpoints (or diff against live `WORKSPACE` files) with a changed-file sidebar and color-coded unified diffs.
+  3. **Activity Logs & Breakdown:** Real-time searchable/filterable `event_log` feed alongside visual horizontal bar charts for top token-saving tools and slowest tools.
 
 ---
 

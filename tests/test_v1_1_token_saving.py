@@ -257,9 +257,10 @@ class TestConfigPolicyPrecedenceAndEngine(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_version_bumped_to_1_1_0(self) -> None:
-        self.assertEqual(__version__, "1.1.0")
+        parts = tuple(int(p) for p in __version__.split("."))
+        self.assertGreaterEqual(parts, (1, 1, 0))
         pyproject_text = (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.1.0"', pyproject_text)
+        self.assertIn(f'version = "{__version__}"', pyproject_text)
 
     def test_config_and_policy_max_output_chars_precedence(self) -> None:
         # 1. Default without config.json -> 4000

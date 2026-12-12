@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -11,7 +13,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 from waymark.cas import (
     ContentAddressableStore,
@@ -235,16 +237,59 @@ class IgnoreMatcher:
         return ignored
 
 
-def open_waymark_db(db_path: Path | str) -> sqlite3.Connection:
-    """Open the Waymark SQLite database configured with WAL mode and foreign keys."""
+_SAVEPOINT_COUNTER = itertools.count(1)
+
+
+@contextlib.contextmanager
+def sqlite_tx(
+    conn: sqlite3.Connection, *, immediate: bool = False
+) -> Iterator[None]:
+    """Run a SQLite transaction (using `BEGIN IMMEDIATE` when requested) or nested savepoint."""
+    if conn.in_transaction:
+        sp_name = f"waymark_sp_{next(_SAVEPOINT_COUNTER)}"
+        conn.execute(f"SAVEPOINT {sp_name};")
+        try:
+            yield
+        except BaseException:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+            conn.execute(f"RELEASE SAVEPOINT {sp_name};")
+            raise
+        conn.execute(f"RELEASE SAVEPOINT {sp_name};")
+        return
+
+    conn.execute("BEGIN IMMEDIATE;" if immediate else "BEGIN;")
+    try:
+        yield
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    if conn.in_transaction:
+        conn.commit()
+
+
+def open_waymark_db(
+    db_path: Path | str,
+    *,
+    timeout: float = 5.0,
+    check_same_thread: bool = True,
+) -> sqlite3.Connection:
+    """Open the Waymark SQLite database configured with WAL mode, busy_timeout, and foreign keys."""
     db_str = str(db_path)
     if db_str != ":memory:":
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_str, timeout=10.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
+    busy_ms = max(0, int(round(float(timeout) * 1000)))
+    conn = sqlite3.connect(
+        db_str,
+        timeout=float(timeout),
+        check_same_thread=check_same_thread,
+    )
+    conn.execute(f"PRAGMA busy_timeout={busy_ms};")
+    mode_row = conn.execute("PRAGMA journal_mode;").fetchone()
+    if mode_row is None or str(mode_row[0]).lower() != "wal":
+        conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
-    conn.execute("PRAGMA busy_timeout=10000;")
     return conn
 
 
@@ -293,7 +338,15 @@ class WorkspaceMerkle:
         self.last_warnings: list[str] = []
 
     def _init_schema(self) -> None:
-        with self.conn:
+        existing = {
+            row[0]
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stat_cache', 'trees');"
+            ).fetchall()
+        }
+        if len(existing) == 2:
+            return
+        with sqlite_tx(self.conn):
             self.conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS stat_cache (
@@ -467,7 +520,7 @@ class WorkspaceMerkle:
             (rel_path,) for rel_path in cached_rows if rel_path not in seen_paths
         ]
 
-        with self.conn:
+        with sqlite_tx(self.conn):
             if upserts:
                 self.conn.executemany(
                     """
@@ -606,7 +659,7 @@ class WorkspaceMerkle:
             )
             written_paths.append(rel_posix)
 
-        with self.conn:
+        with sqlite_tx(self.conn):
             if deleted_paths:
                 self.conn.executemany(
                     "DELETE FROM stat_cache WHERE rel_path = ?;",
@@ -747,7 +800,7 @@ class WorkspaceMerkle:
         stale_cache_keys = [
             (rel_path,) for rel_path in cached_rows if rel_path not in target_entries
         ]
-        with self.conn:
+        with sqlite_tx(self.conn):
             if stale_cache_keys:
                 self.conn.executemany(
                     "DELETE FROM stat_cache WHERE rel_path = ?;",

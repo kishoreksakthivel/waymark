@@ -1,6 +1,30 @@
-# `waymark` v1.1 Internals & Architecture Reference
+# `waymark` v1.2 Internals & Architecture Reference
 
-This document details the storage layout, SQLite schemas, cryptographic hashing, fast-path algorithms, token-saving slicing/telemetry layer, security firewall, and wire protocol implemented in `waymark` v1.1. Every table name, column, flag, exception class, and algorithm corresponds directly to the modules under `waymark/`.
+This document details the storage layout, SQLite schemas, cryptographic hashing, fast-path algorithms, token-saving slicing/telemetry layer, structured `event_log` observability, localhost HTTP/SSE UI server, security firewall, and wire protocol implemented in `waymark` v1.2. Every table name, column, flag, exception class, and algorithm corresponds directly to the modules under `waymark/`.
+
+---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
 
 ---
 
@@ -11,10 +35,11 @@ This document details the storage layout, SQLite schemas, cryptographic hashing,
 1. **Tier 1 — Content-Addressable Blob Store (`.waymark/objects/`):** Managed by `ContentAddressableStore` (`waymark/cas.py`). Stores immutable, `zlib`-compressed file payloads and spooled large tool outputs sharded by SHA-256 prefix (`<sha256[:2]>/<sha256[2:]>`).
 2. **Tier 2 — SQLite WAL State Database (`.waymark/waymark.db`):** Managed jointly by `WorkspaceMerkle` (`waymark/merkle.py`) and `ExecutionDAG` (`waymark/dag.py`). Stores the `stat_cache` index, canonical Merkle `trees`, `meta` pointers (`head_node_id`, `active_branch`), the branching `nodes` DAG, and the `token_ledger` telemetry table.
 
-Supporting configuration & slicing modules:
+Supporting configuration, slicing, and UI modules:
 - `.waymark/policy.json` — Loaded by `CapabilityPolicy` (`waymark/policy.py`), supporting per-rule/per-tool `max_output_chars` overrides via `PolicyRule`.
-- `.waymark/config.json` — Loaded lazily by `WaymarkConfig` (`waymark/config.py`) with safe defaults when missing.
+- `.waymark/config.json` — Loaded lazily by `WaymarkConfig` (`waymark/config.py`) with safe defaults when missing (`enable_ndjson_log`, `ui_host`, `ui_port` added in v1.2).
 - `waymark/slicer.py` — Implements error-weighted line slicing (`select_line_indices`), `spool_output`, `read_cas_slice`, and `format_replay_hit_pointer`.
+- `waymark/ui_server.py` + `waymark/static/index.html` — Zero-dependency `ThreadingHTTPServer` + SSE dashboard server and embedded GitUp-style single-page UI.
 - `.waymarkignore` — Loaded by `IgnoreMatcher` (`waymark/merkle.py`).
 
 ### End-to-End Lifecycle of a Single Tool Invocation
@@ -33,6 +58,30 @@ When an agent calls `waymark_write` (via `mcp_server.py`) or a user runs `waymar
    - `fs_write`, `fs_patch`, `fs_delete`: Applies atomic write (`atomic_write_bytes`) or unlink (`safe_unlink`), then runs `merkle.snapshot()` to compute `post_tree_hash`.
    - `shell_exec`: Runs `subprocess.run(..., shell=True)` with `PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`, and `PYTHONDONTWRITEBYTECODE=1` (by default, preventing stale `.pyc` bytecode caches on rapid equal-size edits), then unconditionally runs `merkle.snapshot()` (even on non-zero exit or `TimeoutExpired`) to capture indirect workspace mutations.
 7. **DAG Commit (`dag.py`):** `dag.record_node()` inserts the node row with `parent_id = head_node_id`, updates `meta.head_node_id` and `meta.active_branch` in a single SQLite transaction, and returns the structured payload.
+
+---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
 
 ---
 
@@ -71,18 +120,44 @@ Because `os.rename()` raises `FileExistsError` on Windows when the destination e
 
 ---
 
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+---
+
 ## 3. Tier 2 Storage & Snapshot Engine (`waymark/merkle.py`)
 
-### SQLite Connection Settings & Schema
+### SQLite Connection Settings, Transactions & Schema
 
-`open_waymark_db(db_path)` opens `.waymark/waymark.db` with `timeout=10.0` and enforces four connection pragmas:
+`open_waymark_db(db_path, *, timeout=5.0, check_same_thread=True)` opens `.waymark/waymark.db` with `timeout=5.0` and configures connection pragmas:
 
 ```sql
+PRAGMA busy_timeout=5000;
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
-PRAGMA busy_timeout=10000;
 ```
+
+`sqlite_tx(conn, *, immediate=False)` manages atomic transactions: outermost calls start `BEGIN` (or `BEGIN IMMEDIATE` for mutating lifecycle operations like `checkout`, `delete_branch`, and `gc`), while nested calls inside an active transaction use SQLite `SAVEPOINT` / `RELEASE SAVEPOINT` so multi-step operations commit atomically without partial commits. Schema initialization (`_init_schema()`) checks `sqlite_master` first so read-only queries never acquire unnecessary write locks when all tables already exist.
 
 `WorkspaceMerkle._init_schema()` creates the Tier 2 metadata tables:
 
@@ -153,11 +228,35 @@ Because `fs_write` and `fs_patch` write raw UTF-8 bytes without `\r\n` newline c
 
 ---
 
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+---
+
 ## 4. Execution DAG, Branching & 0 ms Replay (`waymark/dag.py` & `waymark/engine.py`)
 
-### Exact SQLite Schema (`meta`, `nodes`, & `token_ledger`)
+### Exact SQLite Schema (`meta`, `nodes`, `token_ledger`, & `event_log`)
 
-`ExecutionDAG._init_schema()` initializes `meta`, `nodes`, `token_ledger`, and B-tree indexes inside `.waymark/waymark.db` idempotently (enabling zero-downtime v1.0 -> v1.1 upgrades):
+`ExecutionDAG._init_schema()` initializes `meta`, `nodes`, `token_ledger`, `event_log`, and B-tree indexes inside `.waymark/waymark.db` idempotently (enabling zero-downtime v1.0/v1.1 -> v1.2 upgrades):
 
 ```sql
 CREATE TABLE IF NOT EXISTS meta (
@@ -205,6 +304,26 @@ CREATE TABLE IF NOT EXISTS token_ledger (
 
 CREATE INDEX IF NOT EXISTS idx_token_ledger_branch
 ON token_ledger(branch);
+
+CREATE TABLE IF NOT EXISTS event_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    checkpoint_id TEXT,
+    tool_name TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    exit_code INTEGER,
+    policy_verdict TEXT,
+    blob_hash TEXT,
+    summary TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_log_branch
+ON event_log(branch);
+
+CREATE INDEX IF NOT EXISTS idx_event_log_type
+ON event_log(event_type);
 ```
 
 Allowed `effect_kind` values (`VALID_EFFECT_KINDS`): `"read"`, `"direct_write"`, `"shell_delta"`, `"checkpoint"`, `"init"`.
@@ -248,7 +367,103 @@ Design invariants:
 ### Direct vs. Inferred Effects (`effect_kind`)
 
 | Tool(s) | `effect_kind` | `is_deterministic` | Tree Snapshot Behavior |
-| :--- | :--- | :--- | :--- |
+| :---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+--- | :---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+--- | :---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+--- | :---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+--- |
 | `fs_read` | `"read"` | `1` | Pre-snapshot only (`post_tree_hash = pre_tree_hash`). |
 | `fs_write`, `fs_patch`, `fs_delete` | `"direct_write"` | `1` | Pre-snapshot before mutation + post-snapshot immediately after atomic write/unlink. |
 | `shell_exec` | `"shell_delta"` | `1` if `deterministic=True`, else `0` | Pre-snapshot before `subprocess.run` + post-snapshot unconditionally after process exit or `TimeoutExpired` (`exit_code = 124`) to capture indirect file additions, edits, and deletions. |
@@ -264,6 +479,30 @@ Design invariants:
 
 ---
 
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+---
+
 ## 4A. Token-Saving Layer: Slicing, Deltas, Replay Refs & Loop Guard (v1.1)
 
 - **Configuration Hierarchy (`waymark/config.py` + `waymark/policy.py`):**
@@ -275,6 +514,30 @@ Design invariants:
 - **Post-Mutation Workspace Deltas:** When `pre_tree_hash != post_tree_hash`, `WaymarkEngine` calls `merkle.diff_trees()` + `format_tree_diff()` and passes the delta through `spool_output()`, attaching `workspace_delta` (and `delta_blob_hash` if spooled).
 - **Active-Branch Replay Reference Deduplication:** In `_try_replay()`, `dag.has_branch_emitted_replay(active_branch, pre_tree_hash, tool_name, args_hash)` checks whether the cached result was already emitted on `active_branch`. When `True`, `replay_dedup_mode == "reference"`, and `not expand`, emits `[waymark:replay_hit checkpoint="<id>" status="unchanged" raw_chars=<n> saved_tokens=~<est> — pass expand=true if full output is needed]`. When `expand=True`, previously spooled payloads are rehydrated from CAS via `cas.get_text(blob_hash)`.
 - **Loop Guard:** `normalize_command()` collapses unquoted whitespace runs while preserving quoted literals. `dag.count_consecutive_failed_commands()` walks backwards along HEAD's `parent_id` chain on `active_branch`; on 2+ consecutive identical `exit_code != 0` runs, appends `[waymark:loop_guard] ...` to `stderr` (after spooling so the warning is never hidden).
+
+---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
 
 ---
 
@@ -311,6 +574,30 @@ Globs are compiled via `waymark.merkle._glob_to_regex`, converting `*` to `[^/]*
 
 ---
 
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+---
+
 ## 6. Zero-Dependency Stdio MCP Wire Protocol (`waymark/mcp_server.py`)
 
 ### Dual Binary Framing (`newline` & `Content-Length`)
@@ -325,13 +612,37 @@ On Windows, Python text-mode `sys.stdout` translates `\n` to `\r\n`, which break
 ### JSON-RPC 2.0 State Machine & Error Mapping
 
 - **Notifications:** Any message lacking `"id"` or having a `method` starting with `"notifications/"` (including `"notifications/initialized"`) returns `None` from `handle_request()` and produces **no** wire response, strictly obeying JSON-RPC 2.0.
-- **`initialize`:** Echoes `params.protocolVersion` if provided (default `DEFAULT_PROTOCOL_VERSION = "2024-11-05"`), advertises `capabilities: {"tools": {"listChanged": False}}`, and reports `serverInfo: {"name": "waymark", "version": "1.1.0"}`.
+- **`initialize`:** Echoes `params.protocolVersion` if provided (default `DEFAULT_PROTOCOL_VERSION = "2024-11-05"`), advertises `capabilities: {"tools": {"listChanged": False}}`, and reports `serverInfo: {"name": "waymark", "version": "1.2.0"}`.
 - **`ping`:** Returns `{}`.
 - **`tools/list`:** Returns `{"tools": TOOL_DEFINITIONS}` (all 12 tools with strict JSON Schema `inputSchema` and `additionalProperties: False`).
 - **`tools/call`:**
   - Validates tool arguments strictly against `_TOOL_SCHEMAS` via `_validate_tool_arguments()` (rejecting unknown keys, type mismatches, failed `minimum`/`minLength`/`pattern` constraints, and missing required arguments).
   - Protocol errors (`-32700` parse error, `-32600` invalid request / empty batch, `-32601` method not found, `-32602` invalid params or unknown tool) return JSON-RPC `"error"` objects.
   - Tool-level exceptions (`PolicyViolationError`, `WaymarkStorageError` / `ObjectNotFoundError` / `CorruptObjectError`, `NodeNotFoundError`, `TreeNotFoundError`, `ValueError`, `TypeError`, missing argument `KeyError`) and `ok: False` outcomes return valid JSON-RPC results with `"isError": true` and structured details inside both `content[0].text` and `structuredContent`, keeping the MCP server session alive so the agent can inspect the error and recover or rewind.
+
+---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
 
 ---
 
@@ -342,7 +653,103 @@ On Windows, Python text-mode `sys.stdout` translates `\n` to `\r\n`, which break
 Measured on Windows 10, Python 3.11.16 with 500 synthetic Python modules (501 tracked files total including `.waymarkignore`):
 
 | Benchmark | Workload | Elapsed (ms) | Details / Speedup |
-| :--- | :--- | ---: | :--- |
+| :---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+--- | :---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+--- | ---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+---: | :---
+
+## 4B. Structured Observability, Metrics & Localhost HTTP/SSE Server (v1.2)
+
+### Event Recording & Opt-In NDJSON Stream
+
+`WaymarkEngine` records structured events into `event_log` (and optionally appends single-line UTF-8 JSON objects to `.waymark/logs/events.ndjson` when `WaymarkConfig.enable_ndjson_log` is `True`):
+- `tool_exec`: Fresh execution of `fs_*`, `shell_exec`, `init`, `checkpoint`, `waymark_read_slice`, or `waymark_diff_since`, capturing wall-clock `duration_ms`, `exit_code`, `policy_verdict="allow"`, optional `blob_hash`, and summary.
+- `replay_hit`: Deterministic cache hit or replay reference pointer (`duration_ms=0`).
+- `policy_block`: Raised `PolicyViolationError` on path or command checks (`policy_verdict="deny"`).
+- `loop_guard`: Consecutive identical failing command warning emitted alongside the failing `tool_exec` node.
+- `checkout`, `branch_create`, `branch_delete`, `gc`: Recorded atomically inside `BEGIN IMMEDIATE` transactions across CLI, MCP, and UI actions.
+
+### Metrics Aggregator (`ExecutionDAG.get_metrics` / `WaymarkEngine.get_metrics`)
+
+`get_metrics(branch=None)` merges `get_token_stats(branch)` with `compression_pct`, linear-interpolated `avg_duration_ms`, `p50_duration_ms`, and `p95_duration_ms` over `event_type IN ('tool_exec', 'replay_hit')`, per-tool `by_tool` breakdowns, `event_counts` and `error_rate` (`exit_code != 0`), estimated replay time saved (`est_time_saved_ms`), and repo storage footprint (`cas_object_count`, `cas_total_bytes`, `db_bytes`, `active_branch`, `branch_count`, `node_count`).
+
+### Localhost HTTP + SSE Server (`waymark/ui_server.py`)
+
+- **Port Binding & Windows Socket Safety:** `WaymarkHTTPServer` subclasses `http.server.ThreadingHTTPServer` with `daemon_threads = True` and `allow_reuse_address = os.name != "nt"` (preventing Windows `SO_REUSEADDR` dual-binding so occupied ports properly trigger `WSAEADDRINUSE` and auto-increment from `port` up to `+20`).
+- **CSRF & Origin Guardrails:** Generates a 32-char hex session token (`secrets.token_hex(16)`), prints `http://127.0.0.1:<port>/?token=<token>`, and enforces `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and constant-time `X-Waymark-Token` validation on all `POST` routes (`403 Forbidden` on failure).
+- **Concurrency (`409 Conflict`):** Mutating `POST` routes (`/api/checkout`, `/api/branch`, `/api/branch/delete`, `/api/gc`) run inside `BEGIN IMMEDIATE` transactions with `timeout=5.0` / `busy_timeout=5000`; `sqlite3.OperationalError` lock errors return HTTP `409 Conflict` before modifying workspace files.
+- **Endpoints:** `GET /`, `GET /api/overview`, `GET /api/dag`, `GET /api/logs`, `GET /api/diff`, `GET /api/blob/<sha256>`, `GET /api/events` (0.5 s SSE watermark polling with `shutdown_event` fast-exit), `POST /api/checkout`, `POST /api/branch`, `POST /api/branch/delete`, and `POST /api/gc`.
+
+--- |
 | Cold Snapshot (`init`) | 500 files hashed + zlib CAS | 4238.55 | 0 cache hits, 500 blobs written |
 | Warm Snapshot (`stat_cache`) | 500 files (avg of 5 runs) | 106.01 | 501 hits (40.0x faster) |
 | Checkout Restore | 20 modified, 5 added, 5 deleted | 291.96 | `written=25`, `deleted=5`, `unchanged=476` |

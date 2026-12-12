@@ -7,14 +7,20 @@ import json
 import os
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from waymark.cas import atomic_write_bytes, safe_unlink
 from waymark.config import WaymarkConfig
 from waymark.dag import ExecutionDAG
-from waymark.merkle import DEFAULT_MAX_FILE_SIZE_BYTES, WorkspaceMerkle, format_tree_diff
-from waymark.policy import CapabilityPolicy
+from waymark.merkle import (
+    DEFAULT_MAX_FILE_SIZE_BYTES,
+    WorkspaceMerkle,
+    format_tree_diff,
+    sqlite_tx,
+)
+from waymark.policy import CapabilityPolicy, PolicyViolationError
 from waymark.slicer import (
     format_replay_hit_pointer,
     read_cas_slice,
@@ -111,6 +117,58 @@ def parse_checkpoint_id(checkpoint_id: str | int) -> int:
     return node_id
 
 
+def _summarize_tool_event(
+    tool_name: str,
+    args: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    exit_code: int,
+) -> str:
+    """Build a concise, human-readable summary string for `event_log`."""
+    if tool_name == "init":
+        return f"Initialized workspace ({payload.get('total_files', 0)} tracked files)"
+    if tool_name == "checkpoint":
+        label = str(args.get("label", payload.get("label", "checkpoint")))
+        return f"Saved checkpoint '{label}'"[:240]
+    if tool_name == "fs_read":
+        path = str(args.get("path", payload.get("path", "")))
+        if exit_code != 0:
+            return f"Failed to read {path}: {payload.get('error', 'error')}"[:240]
+        if payload.get("spooled"):
+            return f"Read {path} ({payload.get('total_lines', 0)} lines, spooled)"[:240]
+        return f"Read {path}"[:240]
+    if tool_name == "fs_write":
+        path = str(args.get("path", payload.get("path", "")))
+        if exit_code != 0:
+            return f"Failed to write {path}: {payload.get('error', 'error')}"[:240]
+        return f"Wrote {path} ({payload.get('bytes_written', 0)} B)"[:240]
+    if tool_name == "fs_patch":
+        path = str(args.get("path", payload.get("path", "")))
+        if exit_code != 0:
+            return f"Failed to patch {path}: {payload.get('error', 'error')}"[:240]
+        return f"Patched {path} ({payload.get('replacements', 0)} replacements)"[:240]
+    if tool_name == "fs_delete":
+        path = str(args.get("path", payload.get("path", "")))
+        if exit_code != 0:
+            return f"Failed to delete {path}: {payload.get('error', 'error')}"[:240]
+        return f"Deleted {path}"[:240]
+    if tool_name == "shell_exec":
+        cmd = str(args.get("command", payload.get("command", ""))).strip()
+        short_cmd = (cmd[:77] + "...") if len(cmd) > 80 else cmd
+        if payload.get("timed_out"):
+            return f'Timed out "{short_cmd}" (exit {exit_code})'[:240]
+        return f'Ran "{short_cmd}" (exit {exit_code})'[:240]
+    if tool_name == "waymark_read_slice":
+        b_hash = str(payload.get("blob_hash", ""))[:12]
+        return (
+            f"Read CAS slice {b_hash} "
+            f"lines {payload.get('start_line', 0)}-{payload.get('end_line', 0)}"
+        )[:240]
+    if tool_name == "waymark_diff_since":
+        return f"Diffed workspace since #{payload.get('checkpoint_id', '?')}"[:240]
+    return f"Executed {tool_name} (exit {exit_code})"[:240]
+
+
 class WaymarkEngine:
     """Sandboxed, DAG-tracked, deterministically replayable execution runtime."""
 
@@ -170,6 +228,144 @@ class WaymarkEngine:
     def reload_config(self) -> WaymarkConfig:
         """Reload `.waymark/config.json` from disk."""
         return self.get_config()
+
+    def _append_ndjson_event(
+        self, event_obj: dict[str, Any], *, config: WaymarkConfig | None = None
+    ) -> None:
+        cfg = config if config is not None else self.get_config()
+        if not cfg.enable_ndjson_log:
+            return
+        logs_dir = self.waymark_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        ndjson_path = logs_dir / "events.ndjson"
+        line = json.dumps(event_obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with ndjson_path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+
+    def _build_and_record_event(
+        self,
+        *,
+        branch: str,
+        checkpoint_id: str | None,
+        tool_name: str,
+        event_type: str,
+        duration_ms: int = 0,
+        exit_code: int | None = None,
+        policy_verdict: str | None = None,
+        blob_hash: str | None = None,
+        summary: str,
+    ) -> dict[str, Any]:
+        ts = datetime.now(timezone.utc).isoformat()
+        row_id = self.dag.record_event(
+            branch=branch,
+            checkpoint_id=checkpoint_id,
+            tool_name=tool_name,
+            event_type=event_type,
+            duration_ms=duration_ms,
+            exit_code=exit_code,
+            policy_verdict=policy_verdict,
+            blob_hash=blob_hash,
+            summary=summary,
+            ts=ts,
+        )
+        return {
+            "id": row_id,
+            "ts": ts,
+            "branch": branch,
+            "checkpoint_id": str(checkpoint_id) if checkpoint_id is not None else None,
+            "tool_name": tool_name,
+            "event_type": event_type,
+            "duration_ms": max(0, int(duration_ms)),
+            "exit_code": int(exit_code) if exit_code is not None else None,
+            "policy_verdict": policy_verdict,
+            "blob_hash": blob_hash,
+            "summary": summary,
+        }
+
+    def _record_event(
+        self,
+        *,
+        branch: str,
+        checkpoint_id: str | None,
+        tool_name: str,
+        event_type: str,
+        duration_ms: int = 0,
+        exit_code: int | None = None,
+        policy_verdict: str | None = None,
+        blob_hash: str | None = None,
+        summary: str,
+        config: WaymarkConfig | None = None,
+    ) -> dict[str, Any]:
+        event_obj = self._build_and_record_event(
+            branch=branch,
+            checkpoint_id=checkpoint_id,
+            tool_name=tool_name,
+            event_type=event_type,
+            duration_ms=duration_ms,
+            exit_code=exit_code,
+            policy_verdict=policy_verdict,
+            blob_hash=blob_hash,
+            summary=summary,
+        )
+        self._append_ndjson_event(event_obj, config=config)
+        return event_obj
+
+    def _check_policy_read(
+        self, path: str, *, tool_name: str = "fs_read"
+    ) -> tuple[Path, str]:
+        try:
+            return self.policy.check_read(path)
+        except PolicyViolationError as exc:
+            self._record_event(
+                branch=self.dag.get_active_branch(),
+                checkpoint_id=None,
+                tool_name=tool_name,
+                event_type="policy_block",
+                duration_ms=0,
+                exit_code=None,
+                policy_verdict="deny",
+                blob_hash=None,
+                summary=f"Blocked {tool_name} ({exc.rule}): {exc.target}"[:240],
+            )
+            raise
+
+    def _check_policy_write(
+        self, path: str, *, tool_name: str
+    ) -> tuple[Path, str]:
+        try:
+            return self.policy.check_write(path)
+        except PolicyViolationError as exc:
+            self._record_event(
+                branch=self.dag.get_active_branch(),
+                checkpoint_id=None,
+                tool_name=tool_name,
+                event_type="policy_block",
+                duration_ms=0,
+                exit_code=None,
+                policy_verdict="deny",
+                blob_hash=None,
+                summary=f"Blocked {tool_name} ({exc.rule}): {exc.target}"[:240],
+            )
+            raise
+
+    def _check_policy_exec(
+        self, command: str, *, tool_name: str = "shell_exec"
+    ) -> str:
+        try:
+            return self.policy.check_exec(command)
+        except PolicyViolationError as exc:
+            self._record_event(
+                branch=self.dag.get_active_branch(),
+                checkpoint_id=None,
+                tool_name=tool_name,
+                event_type="policy_block",
+                duration_ms=0,
+                exit_code=None,
+                policy_verdict="deny",
+                blob_hash=None,
+                summary=f"Blocked {tool_name} ({exc.rule}): {exc.target}"[:240],
+            )
+            raise
 
     def _effective_spool_chars(
         self,
@@ -301,23 +497,37 @@ class WaymarkEngine:
             "total_files": stats.total_files,
             "warnings": stats.warnings,
         }
-        node_id = self.dag.record_node(
-            tool_name="init",
-            args_json=args_json,
-            args_hash=args_hash,
-            pre_tree_hash=stats.tree_hash,
-            post_tree_hash=stats.tree_hash,
-            output_json=json.dumps(output_payload, separators=(",", ":")),
-            exit_code=0,
-            effect_kind="init",
-            is_deterministic=False,
-            duration_ms=duration_ms,
-        )
+        with sqlite_tx(self.dag.conn):
+            node_id = self.dag.record_node(
+                tool_name="init",
+                args_json=args_json,
+                args_hash=args_hash,
+                pre_tree_hash=stats.tree_hash,
+                post_tree_hash=stats.tree_hash,
+                output_json=json.dumps(output_payload, separators=(",", ":")),
+                exit_code=0,
+                effect_kind="init",
+                is_deterministic=False,
+                duration_ms=duration_ms,
+            )
+            active_branch = self.dag.get_active_branch()
+            ev_obj = self._build_and_record_event(
+                branch=active_branch,
+                checkpoint_id=str(node_id),
+                tool_name="init",
+                event_type="tool_exec",
+                duration_ms=duration_ms,
+                exit_code=0,
+                policy_verdict="allow",
+                blob_hash=None,
+                summary=f"Initialized workspace ({stats.total_files} tracked files)",
+            )
+        self._append_ndjson_event(ev_obj)
         return {
             "initialized": True,
             "already_initialized": False,
             "node_id": node_id,
-            "branch_name": self.dag.get_active_branch(),
+            "branch_name": active_branch,
             "tree_hash": stats.tree_hash,
             "total_files": stats.total_files,
             "warnings": stats.warnings,
@@ -338,18 +548,31 @@ class WaymarkEngine:
             "warnings": stats.warnings,
             "exit_code": 0,
         }
-        node_id = self.dag.record_node(
-            tool_name="checkpoint",
-            args_json=args_json,
-            args_hash=args_hash,
-            pre_tree_hash=stats.tree_hash,
-            post_tree_hash=stats.tree_hash,
-            output_json=json.dumps(output_payload, separators=(",", ":")),
-            exit_code=0,
-            effect_kind="checkpoint",
-            is_deterministic=False,
-            duration_ms=duration_ms,
-        )
+        with sqlite_tx(self.dag.conn):
+            node_id = self.dag.record_node(
+                tool_name="checkpoint",
+                args_json=args_json,
+                args_hash=args_hash,
+                pre_tree_hash=stats.tree_hash,
+                post_tree_hash=stats.tree_hash,
+                output_json=json.dumps(output_payload, separators=(",", ":")),
+                exit_code=0,
+                effect_kind="checkpoint",
+                is_deterministic=False,
+                duration_ms=duration_ms,
+            )
+            ev_obj = self._build_and_record_event(
+                branch=self.dag.get_active_branch(),
+                checkpoint_id=str(node_id),
+                tool_name="checkpoint",
+                event_type="tool_exec",
+                duration_ms=duration_ms,
+                exit_code=0,
+                policy_verdict="allow",
+                blob_hash=None,
+                summary=f"Saved checkpoint '{label}'"[:240],
+            )
+        self._append_ndjson_event(ev_obj)
         return {
             **output_payload,
             "node_id": node_id,
@@ -448,27 +671,40 @@ class WaymarkEngine:
                     ref_payload["replacements"] = hit_out["replacements"]
                 ref_payload["message"] = pointer
 
-            node_id = self.dag.record_node(
-                tool_name=tool_name,
-                args_json=args_json,
-                args_hash=args_hash,
-                pre_tree_hash=pre_tree_hash,
-                post_tree_hash=post_tree_hash,
-                output_json=json.dumps(ref_payload, separators=(",", ":")),
-                exit_code=hit["exit_code"],
-                effect_kind=effect_kind,
-                is_deterministic=True,
-                duration_ms=0,
-                replayed=True,
-            )
-            self.dag.record_token_ledger(
-                branch=active_branch,
-                checkpoint_id=str(node_id),
-                tool_name=tool_name,
-                mechanism="replay_ref",
-                raw_chars=orig_raw_chars,
-                emitted_chars=len(pointer),
-            )
+            with sqlite_tx(self.dag.conn):
+                node_id = self.dag.record_node(
+                    tool_name=tool_name,
+                    args_json=args_json,
+                    args_hash=args_hash,
+                    pre_tree_hash=pre_tree_hash,
+                    post_tree_hash=post_tree_hash,
+                    output_json=json.dumps(ref_payload, separators=(",", ":")),
+                    exit_code=hit["exit_code"],
+                    effect_kind=effect_kind,
+                    is_deterministic=True,
+                    duration_ms=0,
+                    replayed=True,
+                )
+                self.dag.record_token_ledger(
+                    branch=active_branch,
+                    checkpoint_id=str(node_id),
+                    tool_name=tool_name,
+                    mechanism="replay_ref",
+                    raw_chars=orig_raw_chars,
+                    emitted_chars=len(pointer),
+                )
+                ev_obj = self._build_and_record_event(
+                    branch=active_branch,
+                    checkpoint_id=str(node_id),
+                    tool_name=tool_name,
+                    event_type="replay_hit",
+                    duration_ms=0,
+                    exit_code=int(hit["exit_code"]),
+                    policy_verdict="allow",
+                    blob_hash=ref_payload.get("blob_hash"),
+                    summary=f"Replay hit (ref) for {tool_name} from #{hit['node_id']}",
+                )
+            self._append_ndjson_event(ev_obj, config=cfg)
             ref_payload.update(
                 {
                     "node_id": node_id,
@@ -508,21 +744,6 @@ class WaymarkEngine:
                 hit_out["delta_blob_hash"]
             )
 
-        stored_json = json.dumps(hit_out, separators=(",", ":"))
-        node_id = self.dag.record_node(
-            tool_name=tool_name,
-            args_json=args_json,
-            args_hash=args_hash,
-            pre_tree_hash=pre_tree_hash,
-            post_tree_hash=post_tree_hash,
-            output_json=stored_json,
-            exit_code=hit["exit_code"],
-            effect_kind=effect_kind,
-            is_deterministic=True,
-            duration_ms=0,
-            replayed=True,
-        )
-
         if hit_out.get("spooled") or hit_out.get("delta_blob_hash"):
             mech = "cas_spool"
             emitted_chars = int(hit_out.get("emitted_chars", orig_raw_chars))
@@ -533,14 +754,41 @@ class WaymarkEngine:
             mech = "passthrough"
             emitted_chars = orig_raw_chars
 
-        self.dag.record_token_ledger(
-            branch=active_branch,
-            checkpoint_id=str(node_id),
-            tool_name=tool_name,
-            mechanism=mech,
-            raw_chars=orig_raw_chars,
-            emitted_chars=emitted_chars,
-        )
+        stored_json = json.dumps(hit_out, separators=(",", ":"))
+        with sqlite_tx(self.dag.conn):
+            node_id = self.dag.record_node(
+                tool_name=tool_name,
+                args_json=args_json,
+                args_hash=args_hash,
+                pre_tree_hash=pre_tree_hash,
+                post_tree_hash=post_tree_hash,
+                output_json=stored_json,
+                exit_code=hit["exit_code"],
+                effect_kind=effect_kind,
+                is_deterministic=True,
+                duration_ms=0,
+                replayed=True,
+            )
+            self.dag.record_token_ledger(
+                branch=active_branch,
+                checkpoint_id=str(node_id),
+                tool_name=tool_name,
+                mechanism=mech,
+                raw_chars=orig_raw_chars,
+                emitted_chars=emitted_chars,
+            )
+            ev_obj = self._build_and_record_event(
+                branch=active_branch,
+                checkpoint_id=str(node_id),
+                tool_name=tool_name,
+                event_type="replay_hit",
+                duration_ms=0,
+                exit_code=int(hit["exit_code"]),
+                policy_verdict="allow",
+                blob_hash=hit_out.get("blob_hash") or hit_out.get("delta_blob_hash"),
+                summary=f"Replay hit for {tool_name} from #{hit['node_id']}",
+            )
+        self._append_ndjson_event(ev_obj, config=cfg)
 
         result = dict(hit_out)
         result.update(
@@ -571,35 +819,78 @@ class WaymarkEngine:
         ledger_mechanism: str = "passthrough",
         ledger_raw_chars: int | None = None,
         ledger_emitted_chars: int | None = None,
+        config: WaymarkConfig | None = None,
     ) -> dict[str, Any]:
         duration_ms = int(round((time.perf_counter() - started_at) * 1000))
         output_json = json.dumps(output_payload, separators=(",", ":"))
-        node_id = self.dag.record_node(
-            tool_name=tool_name,
-            args_json=args_json,
-            args_hash=args_hash,
-            pre_tree_hash=pre_tree_hash,
-            post_tree_hash=post_tree_hash,
-            output_json=output_json,
-            exit_code=exit_code,
-            effect_kind=effect_kind,
-            is_deterministic=is_deterministic,
-            duration_ms=duration_ms,
-            replayed=False,
-        )
-
+        args_dict = json.loads(args_json) if args_json else {}
         raw_val = len(output_json) if ledger_raw_chars is None else ledger_raw_chars
         emitted_val = (
             raw_val if ledger_emitted_chars is None else ledger_emitted_chars
         )
-        self.dag.record_token_ledger(
-            branch=self.dag.get_active_branch(),
-            checkpoint_id=str(node_id),
-            tool_name=tool_name,
-            mechanism=ledger_mechanism,
-            raw_chars=raw_val,
-            emitted_chars=emitted_val,
+        blob_hash = output_payload.get("blob_hash") or output_payload.get(
+            "delta_blob_hash"
         )
+        summary = _summarize_tool_event(
+            tool_name, args_dict, output_payload, exit_code=exit_code
+        )
+
+        ndjson_events: list[dict[str, Any]] = []
+        with sqlite_tx(self.dag.conn):
+            active_branch = self.dag.get_active_branch()
+            node_id = self.dag.record_node(
+                tool_name=tool_name,
+                args_json=args_json,
+                args_hash=args_hash,
+                pre_tree_hash=pre_tree_hash,
+                post_tree_hash=post_tree_hash,
+                output_json=output_json,
+                exit_code=exit_code,
+                effect_kind=effect_kind,
+                is_deterministic=is_deterministic,
+                duration_ms=duration_ms,
+                replayed=False,
+            )
+            self.dag.record_token_ledger(
+                branch=active_branch,
+                checkpoint_id=str(node_id),
+                tool_name=tool_name,
+                mechanism=ledger_mechanism,
+                raw_chars=raw_val,
+                emitted_chars=emitted_val,
+            )
+            ndjson_events.append(
+                self._build_and_record_event(
+                    branch=active_branch,
+                    checkpoint_id=str(node_id),
+                    tool_name=tool_name,
+                    event_type="tool_exec",
+                    duration_ms=duration_ms,
+                    exit_code=exit_code,
+                    policy_verdict="allow",
+                    blob_hash=blob_hash if isinstance(blob_hash, str) else None,
+                    summary=summary,
+                )
+            )
+            if output_payload.get("loop_guard"):
+                lg_count = int(output_payload.get("loop_guard_count", 2))
+                cmd_preview = str(args_dict.get("command", "")).strip()[:120]
+                ndjson_events.append(
+                    self._build_and_record_event(
+                        branch=active_branch,
+                        checkpoint_id=str(node_id),
+                        tool_name=tool_name,
+                        event_type="loop_guard",
+                        duration_ms=0,
+                        exit_code=exit_code,
+                        policy_verdict="allow",
+                        blob_hash=blob_hash if isinstance(blob_hash, str) else None,
+                        summary=f"Loop guard ({lg_count}x consecutive failure): {cmd_preview}"[:240],
+                    )
+                )
+
+        for ev_obj in ndjson_events:
+            self._append_ndjson_event(ev_obj, config=config)
 
         return {
             **output_payload,
@@ -619,7 +910,7 @@ class WaymarkEngine:
         expand: bool = False,
     ) -> dict[str, Any]:
         """Read a UTF-8 file inside the workspace with policy checks, spooling, and replay."""
-        resolved_path, rel_posix = self.policy.check_read(path)
+        resolved_path, rel_posix = self._check_policy_read(path, tool_name="fs_read")
         if start_line is not None and start_line < 1:
             raise ValueError("start_line must be >= 1")
         if end_line is not None and end_line < 1:
@@ -773,7 +1064,7 @@ class WaymarkEngine:
         self, path: str, content: str, *, expand: bool = False
     ) -> dict[str, Any]:
         """Atomically write UTF-8 *content* to *path* inside the workspace."""
-        resolved_path, rel_posix = self.policy.check_write(path)
+        resolved_path, rel_posix = self._check_policy_write(path, tool_name="fs_write")
         args_json, args_hash = canonicalize_args(
             {"content": content, "path": rel_posix}
         )
@@ -840,7 +1131,7 @@ class WaymarkEngine:
         self, path: str, search: str, replace: str, *, expand: bool = False
     ) -> dict[str, Any]:
         """Apply an exact deterministic single/multi-match replacement to *path*."""
-        resolved_path, rel_posix = self.policy.check_write(path)
+        resolved_path, rel_posix = self._check_policy_write(path, tool_name="fs_patch")
         args_json, args_hash = canonicalize_args(
             {"path": rel_posix, "replace": replace, "search": search}
         )
@@ -972,7 +1263,7 @@ class WaymarkEngine:
 
     def fs_delete(self, path: str, *, expand: bool = False) -> dict[str, Any]:
         """Delete a single file inside the workspace and record the post-tree snapshot."""
-        resolved_path, rel_posix = self.policy.check_write(path)
+        resolved_path, rel_posix = self._check_policy_write(path, tool_name="fs_delete")
         args_json, args_hash = canonicalize_args({"path": rel_posix})
         pre_tree_hash = self.merkle.snapshot()
         effective_spool_chars, cfg = self._effective_spool_chars(
@@ -1059,7 +1350,7 @@ class WaymarkEngine:
         expand: bool = False,
     ) -> dict[str, Any]:
         """Run *command* under capability policy, capturing pre/post workspace tree deltas."""
-        clean_command = self.policy.check_exec(command)
+        clean_command = self._check_policy_exec(command, tool_name="shell_exec")
         timeout_val = int(timeout_sec)
         if timeout_val <= 0:
             raise ValueError("timeout_sec must be > 0")
@@ -1292,7 +1583,8 @@ class WaymarkEngine:
         end_line: int = 100,
     ) -> dict[str, Any]:
         """Read a clamped 1-based inclusive line slice from CAS capped at `max_output_chars`."""
-        effective_limit, _ = self._effective_spool_chars(tool_name="waymark_read_slice")
+        t0 = time.perf_counter()
+        effective_limit, cfg = self._effective_spool_chars(tool_name="waymark_read_slice")
         res = read_cas_slice(
             self.merkle.cas,
             blob_hash,
@@ -1300,15 +1592,30 @@ class WaymarkEngine:
             end_line=int(end_line),
             max_output_chars=effective_limit,
         )
+        duration_ms = int(round((time.perf_counter() - t0) * 1000))
         content_len = len(str(res.get("content", "")))
-        self.dag.record_token_ledger(
-            branch=self.dag.get_active_branch(),
-            checkpoint_id=None,
-            tool_name="waymark_read_slice",
-            mechanism="passthrough",
-            raw_chars=content_len,
-            emitted_chars=content_len,
-        )
+        active_branch = self.dag.get_active_branch()
+        with sqlite_tx(self.dag.conn):
+            self.dag.record_token_ledger(
+                branch=active_branch,
+                checkpoint_id=None,
+                tool_name="waymark_read_slice",
+                mechanism="passthrough",
+                raw_chars=content_len,
+                emitted_chars=content_len,
+            )
+            ev_obj = self._build_and_record_event(
+                branch=active_branch,
+                checkpoint_id=None,
+                tool_name="waymark_read_slice",
+                event_type="tool_exec",
+                duration_ms=duration_ms,
+                exit_code=0,
+                policy_verdict="allow",
+                blob_hash=str(res.get("blob_hash") or ""),
+                summary=_summarize_tool_event("waymark_read_slice", {}, res, exit_code=0),
+            )
+        self._append_ndjson_event(ev_obj, config=cfg)
         return res
 
     def diff_since(
@@ -1317,6 +1624,7 @@ class WaymarkEngine:
         path_prefix: str | None = None,
     ) -> dict[str, Any]:
         """Compute Merkle diff + unified hunks from *checkpoint_id* to current workspace."""
+        t0 = time.perf_counter()
         node_id = parse_checkpoint_id(checkpoint_id)
         node = self.dag.get_node(node_id)
         base_tree_hash = node["post_tree_hash"]
@@ -1337,16 +1645,10 @@ class WaymarkEngine:
             exit_code=0,
             config=cfg,
         )
+        duration_ms = int(round((time.perf_counter() - t0) * 1000))
 
         mech = "cas_spool" if spool_res.spooled else "merkle_diff"
-        self.dag.record_token_ledger(
-            branch=self.dag.get_active_branch(),
-            checkpoint_id=str(node_id),
-            tool_name="waymark_diff_since",
-            mechanism=mech,
-            raw_chars=spool_res.raw_chars,
-            emitted_chars=spool_res.emitted_chars,
-        )
+        active_branch = self.dag.get_active_branch()
 
         payload: dict[str, Any] = {
             "ok": True,
@@ -1368,12 +1670,163 @@ class WaymarkEngine:
             payload["diffs"] = {}
         else:
             payload["diffs"] = diff["diffs"]
+
+        with sqlite_tx(self.dag.conn):
+            self.dag.record_token_ledger(
+                branch=active_branch,
+                checkpoint_id=str(node_id),
+                tool_name="waymark_diff_since",
+                mechanism=mech,
+                raw_chars=spool_res.raw_chars,
+                emitted_chars=spool_res.emitted_chars,
+            )
+            ev_obj = self._build_and_record_event(
+                branch=active_branch,
+                checkpoint_id=str(node_id),
+                tool_name="waymark_diff_since",
+                event_type="tool_exec",
+                duration_ms=duration_ms,
+                exit_code=0,
+                policy_verdict="allow",
+                blob_hash=spool_res.blob_hash,
+                summary=_summarize_tool_event(
+                    "waymark_diff_since", {}, payload, exit_code=0
+                ),
+            )
+        self._append_ndjson_event(ev_obj, config=cfg)
         return payload
 
     def stats(self, branch: str | None = None) -> dict[str, Any]:
         """Return aggregated token-saving telemetry from `token_ledger`."""
         data = self.dag.get_token_stats(branch=branch)
         return {"ok": True, **data}
+
+    def get_metrics(self, branch: str | None = None) -> dict[str, Any]:
+        """Return combined token, latency, event, and storage metrics."""
+        return {"ok": True, **self.dag.get_metrics(branch=branch)}
+
+    def get_logs(
+        self,
+        *,
+        branch: str | None = None,
+        event_type: str | None = None,
+        tool_name: str | None = None,
+        query: str | None = None,
+        limit: int = 150,
+    ) -> list[dict[str, Any]]:
+        """Query structured events from `event_log` newest-first."""
+        return self.dag.get_events(
+            branch=branch,
+            event_type=event_type,
+            tool_name=tool_name,
+            query=query,
+            limit=limit,
+        )
+
+    def checkout(
+        self, checkpoint_id: str | int, branch_name: str | None = None
+    ) -> dict[str, Any]:
+        """Check out *checkpoint_id* under a `BEGIN IMMEDIATE` transaction and record an event."""
+        node_id = parse_checkpoint_id(checkpoint_id)
+        t0 = time.perf_counter()
+        with sqlite_tx(self.dag.conn, immediate=True):
+            res = self.dag.checkout(node_id, branch_name=branch_name)
+            duration_ms = int(round((time.perf_counter() - t0) * 1000))
+            ev_obj = self._build_and_record_event(
+                branch=res["branch_name"],
+                checkpoint_id=str(res["node_id"]),
+                tool_name="checkout",
+                event_type="checkout",
+                duration_ms=duration_ms,
+                exit_code=None,
+                policy_verdict="allow",
+                blob_hash=None,
+                summary=f"Checked out #{res['node_id']} on branch '{res['branch_name']}'",
+            )
+        self._append_ndjson_event(ev_obj)
+        return res
+
+    def create_branch(
+        self, name: str, from_checkpoint_id: str | int | None = None
+    ) -> dict[str, Any]:
+        """Create/switch to branch *name* at *from_checkpoint_id* (or current HEAD) and log event."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("branch_name must not be empty")
+        clean_name = name.strip()
+        if "\x00" in clean_name or "\n" in clean_name or "\r" in clean_name:
+            raise ValueError("Branch name contains invalid characters")
+
+        t0 = time.perf_counter()
+        with sqlite_tx(self.dag.conn, immediate=True):
+            target_id = (
+                parse_checkpoint_id(from_checkpoint_id)
+                if from_checkpoint_id is not None and str(from_checkpoint_id).strip() != ""
+                else self.dag.get_head_id()
+            )
+            if target_id is None:
+                raise ValueError("Cannot create branch with no HEAD checkpoint")
+            res = self.dag.checkout(target_id, branch_name=clean_name)
+            duration_ms = int(round((time.perf_counter() - t0) * 1000))
+            ev_obj = self._build_and_record_event(
+                branch=res["branch_name"],
+                checkpoint_id=str(res["node_id"]),
+                tool_name="branch",
+                event_type="branch_create",
+                duration_ms=duration_ms,
+                exit_code=None,
+                policy_verdict="allow",
+                blob_hash=None,
+                summary=f"Created branch '{res['branch_name']}' from #{res['node_id']}",
+            )
+        self._append_ndjson_event(ev_obj)
+        return res
+
+    def delete_branch(self, name: str) -> int:
+        """Delete branch *name* under `BEGIN IMMEDIATE` and record a `branch_delete` event."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("branch_name must not be empty")
+        target = name.strip()
+        t0 = time.perf_counter()
+        with sqlite_tx(self.dag.conn, immediate=True):
+            deleted_count = self.dag.delete_branch(target)
+            duration_ms = int(round((time.perf_counter() - t0) * 1000))
+            ev_obj = self._build_and_record_event(
+                branch=target,
+                checkpoint_id=None,
+                tool_name="branch",
+                event_type="branch_delete",
+                duration_ms=duration_ms,
+                exit_code=None,
+                policy_verdict="allow",
+                blob_hash=None,
+                summary=f"Deleted branch '{target}' ({deleted_count} checkpoints)",
+            )
+        self._append_ndjson_event(ev_obj)
+        return deleted_count
+
+    def gc(self) -> dict[str, int]:
+        """Run mark-and-sweep GC under `BEGIN IMMEDIATE` and record a `gc` event."""
+        t0 = time.perf_counter()
+        with sqlite_tx(self.dag.conn, immediate=True):
+            gc_stats = self.dag.gc()
+            duration_ms = int(round((time.perf_counter() - t0) * 1000))
+            ev_obj = self._build_and_record_event(
+                branch=self.dag.get_active_branch(),
+                checkpoint_id=None,
+                tool_name="gc",
+                event_type="gc",
+                duration_ms=duration_ms,
+                exit_code=None,
+                policy_verdict="allow",
+                blob_hash=None,
+                summary=(
+                    f"GC reclaimed {gc_stats['removed_blobs']} blobs "
+                    f"({gc_stats['reclaimed_bytes']} bytes), "
+                    f"{gc_stats['removed_trees']} trees"
+                ),
+            )
+        self._append_ndjson_event(ev_obj)
+        return gc_stats
 
     def replay_lineage(
         self,

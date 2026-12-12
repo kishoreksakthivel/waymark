@@ -587,7 +587,7 @@ class WaymarkMCPServer:
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
         if name == "waymark_checkout":
-            res = self.engine.dag.checkout(
+            res = self.engine.checkout(
                 int(args["node_id"]),
                 branch_name=args.get("branch_name"),
             )

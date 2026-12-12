@@ -1,0 +1,1851 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waymark — Execution Graph &amp; Workspace Time-Travel</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --bg-elev: #161b22;
+    --bg-panel: #131922;
+    --bg-hover: #1f2631;
+    --border: #2a3342;
+    --border-bright: #3b475c;
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --text-dim: #6e7681;
+    --blue: #58a6ff;
+    --blue-soft: rgba(88, 166, 255, 0.14);
+    --green: #3fb950;
+    --green-soft: rgba(63, 185, 80, 0.14);
+    --purple: #a371f7;
+    --purple-soft: rgba(163, 113, 247, 0.16);
+    --cyan: #39c5cf;
+    --amber: #d29922;
+    --amber-soft: rgba(210, 153, 34, 0.16);
+    --red: #f85149;
+    --red-soft: rgba(248, 81, 73, 0.15);
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+    min-height: 100vh;
+  }
+  button, input, select {
+    font-family: inherit;
+    font-size: inherit;
+    color: inherit;
+  }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--border-bright);
+    background: var(--bg-elev);
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-weight: 500;
+    transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+  }
+  button:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--blue);
+  }
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .btn-primary {
+    background: #1f6feb;
+    border-color: #388bfd;
+    color: #ffffff;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: #388bfd;
+  }
+  .btn-danger {
+    background: rgba(248, 81, 73, 0.14);
+    border-color: rgba(248, 81, 73, 0.5);
+    color: #ff7b72;
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: rgba(248, 81, 73, 0.25);
+    border-color: var(--red);
+  }
+  .btn-sm {
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+
+  /* Top Navigation Bar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 20px;
+    background: rgba(13, 17, 23, 0.94);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .brand-logo {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: -0.01em;
+  }
+  .brand-mark {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #388bfd, #a371f7);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    font-size: 13px;
+    color: #fff;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+  .pill-branch {
+    color: var(--blue);
+    border-color: rgba(88, 166, 255, 0.35);
+    background: var(--blue-soft);
+  }
+  .pill-head {
+    color: var(--green);
+    border-color: rgba(63, 185, 80, 0.35);
+    background: var(--green-soft);
+    font-family: var(--mono);
+  }
+  .controls-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .sse-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-dim);
+  }
+  .dot.live {
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
+    animation: pulse 2s infinite;
+  }
+  .dot.warn {
+    background: var(--amber);
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+  }
+  .lock-btn.interactive {
+    border-color: rgba(63, 185, 80, 0.45);
+    background: var(--green-soft);
+    color: #7ee787;
+  }
+  .lock-btn.readonly {
+    border-color: rgba(210, 153, 34, 0.55);
+    background: var(--amber-soft);
+    color: #e3b341;
+  }
+
+  /* Main Container */
+  .container {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 16px 20px 32px;
+  }
+
+  /* Status Banner */
+  .banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: var(--radius);
+    margin-bottom: 14px;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+    font-size: 13px;
+  }
+  .banner.visible { display: flex; }
+  .banner.agent-active {
+    border-color: rgba(88, 166, 255, 0.45);
+    background: rgba(88, 166, 255, 0.1);
+    color: #a5d6ff;
+  }
+  .banner.token-warn {
+    border-color: rgba(210, 153, 34, 0.5);
+    background: var(--amber-soft);
+    color: #e3b341;
+  }
+
+  /* 4 Hero KPI Cards */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 980px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 560px) {
+    .kpi-grid { grid-template-columns: 1fr; }
+  }
+  .kpi-card {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .kpi-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .kpi-value {
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+  .kpi-sub {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  /* Tabs */
+  .tabs-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 16px;
+  }
+  .tab-buttons {
+    display: flex;
+    gap: 4px;
+  }
+  .tab-btn {
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 6px 6px 0 0;
+    background: transparent;
+    padding: 10px 16px;
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+  .tab-btn:hover {
+    color: var(--text);
+    background: var(--bg-elev);
+  }
+  .tab-btn.active {
+    color: var(--blue);
+    border-bottom-color: var(--blue);
+    background: rgba(88, 166, 255, 0.08);
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  /* Empty Onboarding State */
+  .empty-state {
+    background: var(--bg-elev);
+    border: 1px dashed var(--border-bright);
+    border-radius: var(--radius);
+    padding: 32px 24px;
+    text-align: center;
+    max-width: 720px;
+    margin: 24px auto;
+  }
+  .empty-state h2 {
+    margin: 0 0 8px;
+    font-size: 20px;
+  }
+  .empty-state p {
+    color: var(--text-muted);
+    margin: 0 auto 18px;
+    max-width: 540px;
+  }
+  .code-snippet {
+    text-align: left;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: #a5d6ff;
+    overflow-x: auto;
+    margin: 8px auto;
+    max-width: 520px;
+  }
+
+  /* Branch Manager Bar */
+  .branch-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+  .branch-bar-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-right: 4px;
+  }
+  .branch-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-bright);
+    background: var(--bg);
+    font-size: 12px;
+  }
+  .branch-pill.active {
+    border-color: var(--blue);
+    background: var(--blue-soft);
+    color: #a5d6ff;
+    font-weight: 600;
+  }
+  .branch-pill button.branch-switch {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font-weight: inherit;
+    font-size: 12px;
+  }
+  .branch-pill button.branch-switch:hover {
+    background: transparent;
+    text-decoration: underline;
+  }
+  .branch-del-btn {
+    border: none;
+    background: rgba(255, 255, 255, 0.05);
+    padding: 0;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .branch-del-btn:hover:not(:disabled) {
+    background: var(--red-soft);
+    color: #ff7b72;
+  }
+
+  /* Timeline Split Layout */
+  .timeline-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+  @media (max-width: 1024px) {
+    .timeline-layout { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .panel-header {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .panel-title {
+    font-weight: 600;
+    font-size: 13px;
+    color: var(--text);
+  }
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .legend-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .dag-canvas-wrap {
+    overflow: auto;
+    max-height: 560px;
+    min-height: 300px;
+    background:
+      radial-gradient(circle at 1px 1px, rgba(255,255,255,0.04) 1px, transparent 0);
+    background-size: 20px 20px;
+    padding: 12px 28px 12px 28px;
+  }
+  svg.dag-svg {
+    display: block;
+    min-width: 100%;
+  }
+  .dag-node-group {
+    cursor: pointer;
+  }
+  .dag-node-group:hover .dag-node-circle {
+    stroke-width: 3px;
+    filter: brightness(1.18);
+  }
+
+  /* Inspector */
+  .inspector-body {
+    padding: 14px;
+    max-height: 560px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .inspector-title {
+    font-size: 16px;
+    font-weight: 700;
+    margin: 0;
+  }
+  .inspector-meta {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .inspector-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .section-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    font-weight: 600;
+    margin-bottom: 4px;
+  }
+  pre.code-box {
+    margin: 0;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 240px;
+    overflow-y: auto;
+    color: #d0d7de;
+  }
+  pre.code-box.err-box {
+    border-color: rgba(248, 81, 73, 0.35);
+    color: #ffa198;
+  }
+  pre.code-box.warn-box {
+    border-color: rgba(210, 153, 34, 0.45);
+    color: #e3b341;
+  }
+
+  /* Diffs Tab */
+  .diff-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin-bottom: 12px;
+  }
+  .input, select.input {
+    background: var(--bg);
+    border: 1px solid var(--border-bright);
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: var(--text);
+    font-size: 13px;
+  }
+  .diff-layout {
+    display: grid;
+    grid-template-columns: 270px minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  @media (max-width: 820px) {
+    .diff-layout { grid-template-columns: 1fr; }
+  }
+  .file-list {
+    list-style: none;
+    margin: 0;
+    padding: 6px;
+    max-height: 540px;
+    overflow-y: auto;
+  }
+  .file-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .file-item:hover, .file-item.active {
+    background: var(--bg-hover);
+  }
+  .badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+  }
+  .badge-add { background: var(--green-soft); color: var(--green); }
+  .badge-mod { background: var(--blue-soft); color: var(--blue); }
+  .badge-rem { background: var(--red-soft); color: var(--red); }
+  .badge-bin { background: var(--purple-soft); color: var(--purple); }
+  .diff-viewer {
+    padding: 12px;
+    max-height: 540px;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .diff-file-block {
+    margin-bottom: 16px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    overflow: hidden;
+  }
+  .diff-file-title {
+    padding: 6px 10px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+  }
+  .diff-line {
+    padding: 1px 10px;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .diff-line.add { background: rgba(63, 185, 80, 0.16); color: #aff5b4; }
+  .diff-line.del { background: rgba(248, 81, 73, 0.16); color: #ffdcd7; }
+  .diff-line.hunk { background: rgba(88, 166, 255, 0.12); color: #79c0ff; }
+  .diff-line.hdr { color: var(--text-muted); }
+
+  /* Logs & Breakdown Tab */
+  .logs-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .filter-pills {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .filter-pill.active {
+    border-color: var(--blue);
+    background: var(--blue-soft);
+    color: #a5d6ff;
+  }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 820px) {
+    .charts-grid { grid-template-columns: 1fr; }
+  }
+  .bar-list {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .bar-row {
+    display: grid;
+    grid-template-columns: 120px minmax(0, 1fr) 85px;
+    gap: 10px;
+    align-items: center;
+    font-size: 12px;
+  }
+  .bar-track {
+    height: 10px;
+    border-radius: 999px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #388bfd, #3fb950);
+  }
+  .bar-fill.slow {
+    background: linear-gradient(90deg, #d29922, #f85149);
+  }
+  .logs-table-wrap {
+    overflow-x: auto;
+    max-height: 440px;
+  }
+  table.logs-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  table.logs-table th, table.logs-table td {
+    text-align: left;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  table.logs-table th {
+    position: sticky;
+    top: 0;
+    background: var(--bg-panel);
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+  table.logs-table tr:hover td {
+    background: rgba(255, 255, 255, 0.02);
+  }
+  .ev-badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .ev-tool_exec { background: var(--blue-soft); color: var(--blue); }
+  .ev-replay_hit { background: var(--purple-soft); color: #d2a8ff; }
+  .ev-policy_block { background: var(--red-soft); color: #ff7b72; }
+  .ev-loop_guard { background: var(--amber-soft); color: #e3b341; }
+  .ev-checkout, .ev-branch_create, .ev-branch_delete, .ev-gc {
+    background: var(--green-soft); color: #7ee787;
+  }
+  .link-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--blue);
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .link-btn:hover { background: transparent; text-decoration: underline; }
+
+  /* Modal & Toast */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(0, 0, 0, 0.68);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    background: var(--bg-elev);
+    border: 1px solid var(--border-bright);
+    border-radius: 12px;
+    max-width: 440px;
+    width: 100%;
+    padding: 18px 20px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  }
+  .modal-card h3 {
+    margin: 0 0 8px;
+    font-size: 16px;
+  }
+  .modal-card p {
+    margin: 0 0 14px;
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+  }
+  .toast-stack {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 380px;
+  }
+  .toast {
+    background: var(--bg-elev);
+    border: 1px solid var(--border-bright);
+    border-left: 4px solid var(--blue);
+    border-radius: 8px;
+    padding: 10px 14px;
+    font-size: 13px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  }
+  .toast.success { border-left-color: var(--green); }
+  .toast.warn { border-left-color: var(--amber); }
+  .toast.error { border-left-color: var(--red); }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-logo">
+        <span class="brand-mark">W</span>
+        <span>Waymark</span>
+      </div>
+      <span class="pill" id="repo-name-pill">Loading repo...</span>
+      <span class="pill pill-branch" id="active-branch-pill">Branch: main</span>
+      <span class="pill pill-head" id="head-pill">HEAD: —</span>
+    </div>
+    <div class="controls-group">
+      <div class="sse-badge" title="Real-time updates via Server-Sent Events">
+        <span class="dot" id="sse-dot"></span>
+        <span id="sse-label">Connecting...</span>
+      </div>
+      <button id="lock-toggle-btn" class="lock-btn interactive" title="Interactive mode allows checkout, branching, and GC. Click to switch to Read-Only Lock while an agent runs.">
+        Interactive Mode
+      </button>
+      <button id="gc-btn" class="btn-sm" title="Remove unreachable tree snapshots and unused CAS blobs">
+        Clean Up Disk (GC)
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="agent-banner" class="banner agent-active">
+      <span id="agent-banner-text">An AI agent is actively updating the workspace — timeline synced automatically.</span>
+      <button class="btn-sm" onclick="document.getElementById('agent-banner').classList.remove('visible')">Dismiss</button>
+    </div>
+    <div id="token-banner" class="banner token-warn">
+      <span>Read-only session: open the tokenized URL printed in your terminal (<code>/?token=...</code>) to enable workspace actions.</span>
+    </div>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Tokens Saved</span><span id="kpi-compression-badge">0% compressed</span></div>
+        <div class="kpi-value" id="kpi-tokens-saved">~0 tokens</div>
+        <div class="kpi-sub" id="kpi-tokens-sub">0 raw -> 0 emitted chars</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Cache Replay Rate</span><span id="kpi-replay-hits">0 hits</span></div>
+        <div class="kpi-value" id="kpi-replay-rate">0%</div>
+        <div class="kpi-sub" id="kpi-replay-sub">0 ms saved by 0ms replay</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Speed &amp; Safety</span><span id="kpi-blocks-badge">0 blocked</span></div>
+        <div class="kpi-value" id="kpi-latency">0 / 0 ms</div>
+        <div class="kpi-sub" id="kpi-safety-sub">p50 / p95 tool latency • 0 loop warnings</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Storage Footprint</span><span id="kpi-branches-badge">0 branches</span></div>
+        <div class="kpi-value" id="kpi-storage">0 B</div>
+        <div class="kpi-sub" id="kpi-storage-sub">0 CAS blobs • 0 checkpoints</div>
+      </div>
+    </section>
+
+    <div class="tabs-bar">
+      <div class="tab-buttons" role="tablist">
+        <button class="tab-btn active" data-tab="timeline">Timeline &amp; Graph</button>
+        <button class="tab-btn" data-tab="diffs">Changes &amp; Diffs</button>
+        <button class="tab-btn" data-tab="logs">Activity Logs &amp; Breakdown</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;padding-bottom:6px;">
+        <button id="refresh-btn" class="btn-sm" title="Refresh data now">Refresh</button>
+      </div>
+    </div>
+
+    <div id="empty-onboarding" class="empty-state" style="display:none;">
+      <h2>No checkpoints recorded yet</h2>
+      <p>
+        Waymark records every file edit, read, and command in a time-travel execution graph so you can rewind mistakes, compare experiments, and save context tokens.
+      </p>
+      <div class="code-snippet">waymark init<br>waymark exec --deterministic -- pytest -q</div>
+      <p style="margin-top:12px;font-size:12px;">
+        Or connect your AI coding agent via <code>waymark mcp</code> — new checkpoints will appear here automatically in real time.
+      </p>
+    </div>
+
+    <section id="tab-timeline" class="tab-pane active">
+      <div class="branch-bar" id="branch-bar">
+        <span class="branch-bar-label">Branches:</span>
+        <div id="branch-pills" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+        <button id="new-branch-top-btn" class="btn-sm" data-mutates="1">+ New Branch From HEAD</button>
+      </div>
+
+      <div class="timeline-layout">
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-title">Execution Graph (GitUp View)</span>
+            <div class="legend">
+              <span class="legend-item"><span class="legend-dot" style="background:#3b82f6"></span>Fresh Run</span>
+              <span class="legend-item"><span class="legend-dot" style="background:#a371f7"></span>Cached Replay (0ms)</span>
+              <span class="legend-item"><span class="legend-dot" style="background:#d29922"></span>Loop Warning</span>
+              <span class="legend-item"><span class="legend-dot" style="background:#f85149"></span>Failed</span>
+              <span class="legend-item"><span class="legend-dot" style="border:2px solid #3fb950;background:transparent"></span>HEAD</span>
+              <button id="jump-head-btn" class="btn-sm" style="margin-left:4px;">Center HEAD</button>
+            </div>
+          </div>
+          <div class="dag-canvas-wrap" id="dag-canvas-wrap">
+            <svg id="dag-svg" class="dag-svg"></svg>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-title">Checkpoint Inspector</span>
+            <span class="pill" id="inspector-node-pill">Select a node</span>
+          </div>
+          <div class="inspector-body" id="inspector-body">
+            <div style="color:var(--text-muted);padding:24px 0;text-align:center;">
+              Click any node in the graph to inspect outputs, diffs, or rewind your workspace.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-diffs" class="tab-pane">
+      <div class="diff-toolbar">
+        <label style="font-size:12px;color:var(--text-muted);">From:
+          <select id="diff-from-select" class="input"></select>
+        </label>
+        <label style="font-size:12px;color:var(--text-muted);">To:
+          <select id="diff-to-select" class="input"></select>
+        </label>
+        <input id="diff-prefix-input" class="input" type="text" placeholder="Optional path prefix (e.g. src/)" style="min-width:200px;">
+        <button id="run-diff-btn" class="btn-primary btn-sm">Compare Changes</button>
+        <span id="diff-summary-text" style="font-size:12px;color:var(--text-muted);"></span>
+      </div>
+      <div class="diff-layout">
+        <div class="panel">
+          <div class="panel-header"><span class="panel-title">Changed Files</span></div>
+          <ul class="file-list" id="diff-file-list">
+            <li style="padding:12px;color:var(--text-muted);font-size:12px;">Select two checkpoints to compare.</li>
+          </ul>
+        </div>
+        <div class="panel">
+          <div class="panel-header"><span class="panel-title">Unified Diff Viewer</span></div>
+          <div class="diff-viewer" id="diff-viewer">
+            <div style="color:var(--text-muted);padding:18px 8px;">No diff loaded yet.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-logs" class="tab-pane">
+      <div class="charts-grid">
+        <div class="panel">
+          <div class="panel-header"><span class="panel-title">Top Token-Saving Tools</span></div>
+          <div class="bar-list" id="chart-token-tools">
+            <div style="color:var(--text-muted);font-size:12px;">No tool telemetry yet.</div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-header"><span class="panel-title">Slowest Tools (p95 Latency)</span></div>
+          <div class="bar-list" id="chart-slow-tools">
+            <div style="color:var(--text-muted);font-size:12px;">No latency telemetry yet.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Structured Activity Log</span>
+          <div class="logs-toolbar" style="margin:0;">
+            <div class="filter-pills" id="log-filter-pills">
+              <button class="btn-sm filter-pill active" data-ev="">All</button>
+              <button class="btn-sm filter-pill" data-ev="tool_exec">Runs</button>
+              <button class="btn-sm filter-pill" data-ev="replay_hit">Replays</button>
+              <button class="btn-sm filter-pill" data-ev="policy_block">Blocked</button>
+              <button class="btn-sm filter-pill" data-ev="loop_guard">Warnings</button>
+              <button class="btn-sm filter-pill" data-ev="checkout,branch_create,branch_delete,gc">Checkouts / GC</button>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <select id="log-branch-select" class="input" style="padding:4px 8px;font-size:12px;">
+                <option value="">All Branches</option>
+              </select>
+              <input id="log-search-input" class="input" type="search" placeholder="Search logs..." style="padding:4px 8px;font-size:12px;min-width:170px;">
+            </div>
+          </div>
+        </div>
+        <div class="logs-table-wrap">
+          <table class="logs-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Event</th>
+                <th>Branch</th>
+                <th>Checkpoint</th>
+                <th>Tool</th>
+                <th>Latency</th>
+                <th>Summary</th>
+              </tr>
+            </thead>
+            <tbody id="logs-tbody">
+              <tr><td colspan="7" style="color:var(--text-muted);text-align:center;padding:18px;">No events recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal -->
+  <div id="modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h3 id="modal-title">Confirm Action</h3>
+      <p id="modal-desc"></p>
+      <div id="modal-input-wrap" style="display:none;">
+        <input id="modal-input" class="input" type="text" style="width:100%;" placeholder="e.g. experiment-auth-fix">
+      </div>
+      <div class="modal-actions">
+        <button id="modal-cancel-btn">Cancel</button>
+        <button id="modal-confirm-btn" class="btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const state = {
+    token: "",
+    readOnlyLock: false,
+    overview: null,
+    dag: { nodes: [], branches: [], head_node_id: null, active_branch: "main" },
+    selectedNodeId: null,
+    logEventType: "",
+    logBranch: "",
+    logQuery: "",
+    lastWatermark: null,
+    agentBannerTimer: null,
+    modalResolve: null,
+  };
+
+  function initToken() {
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = params.get("token");
+    if (fromUrl) {
+      state.token = fromUrl;
+      try { sessionStorage.setItem("waymark_token", fromUrl); } catch (_) {}
+      try {
+        params.delete("token");
+        const clean = params.toString();
+        const nextUrl = window.location.pathname + (clean ? "?" + clean : "") + window.location.hash;
+        window.history.replaceState({}, "", nextUrl);
+      } catch (_) {}
+    } else {
+      try { state.token = sessionStorage.getItem("waymark_token") || ""; } catch (_) {}
+    }
+    const tokenBanner = document.getElementById("token-banner");
+    if (!state.token) {
+      tokenBanner.classList.add("visible");
+    } else {
+      tokenBanner.classList.remove("visible");
+    }
+  }
+
+  function esc(val) {
+    if (val === null || val === undefined) return "";
+    return String(val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function formatBytes(n) {
+    const num = Number(n) || 0;
+    if (num < 1024) return num + " B";
+    if (num < 1024 * 1024) return (num / 1024).toFixed(1) + " KB";
+    return (num / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function formatTime(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  function showToast(msg, kind = "info") {
+    const stack = document.getElementById("toast-stack");
+    const el = document.createElement("div");
+    el.className = "toast " + kind;
+    el.textContent = msg;
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, 4500);
+  }
+
+  function openModal({ title, desc, confirmLabel = "Confirm", danger = false, withInput = false, placeholder = "" }) {
+    return new Promise((resolve) => {
+      const backdrop = document.getElementById("modal-backdrop");
+      const titleEl = document.getElementById("modal-title");
+      const descEl = document.getElementById("modal-desc");
+      const inputWrap = document.getElementById("modal-input-wrap");
+      const inputEl = document.getElementById("modal-input");
+      const confirmBtn = document.getElementById("modal-confirm-btn");
+
+      titleEl.textContent = title;
+      descEl.textContent = desc;
+      confirmBtn.textContent = confirmLabel;
+      confirmBtn.className = danger ? "btn-danger" : "btn-primary";
+      inputWrap.style.display = withInput ? "block" : "none";
+      inputEl.value = "";
+      inputEl.placeholder = placeholder;
+      backdrop.classList.add("open");
+      if (withInput) {
+        setTimeout(() => inputEl.focus(), 30);
+      }
+
+      const cleanup = (result) => {
+        backdrop.classList.remove("open");
+        state.modalResolve = null;
+        resolve(result);
+      };
+      state.modalResolve = cleanup;
+      confirmBtn.onclick = () => {
+        if (withInput) {
+          const v = inputEl.value.trim();
+          if (!v) {
+            showToast("Please enter a valid name.", "warn");
+            return;
+          }
+          cleanup(v);
+        } else {
+          cleanup(true);
+        }
+      };
+      document.getElementById("modal-cancel-btn").onclick = () => cleanup(null);
+      inputEl.onkeydown = (ev) => {
+        if (ev.key === "Enter") confirmBtn.click();
+        if (ev.key === "Escape") cleanup(null);
+      };
+    });
+  }
+
+  async function apiGet(url) {
+    const resp = await fetch(url, { cache: "no-store" });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw Object.assign(new Error(data.message || data.error || "Request failed"), { status: resp.status, data });
+    }
+    return data;
+  }
+
+  async function apiPost(url, body) {
+    if (state.readOnlyLock) {
+      showToast("Read-Only Lock is active. Switch to Interactive Mode to modify the workspace.", "warn");
+      return null;
+    }
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Waymark-Token": state.token,
+      },
+      body: JSON.stringify(body || {}),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 409) {
+      showToast(data.message || "Agent is currently modifying the workspace—try again in a moment", "warn");
+      return null;
+    }
+    if (resp.status === 403) {
+      document.getElementById("token-banner").classList.add("visible");
+      showToast("Session token missing or rejected (403). Open the tokenized URL from your terminal.", "error");
+      return null;
+    }
+    if (!resp.ok) {
+      showToast(data.message || data.error || "Action failed", "error");
+      return null;
+    }
+    return data;
+  }
+
+  function applyLockUI() {
+    const btn = document.getElementById("lock-toggle-btn");
+    if (state.readOnlyLock) {
+      btn.className = "lock-btn readonly";
+      btn.textContent = "Read-Only Lock";
+    } else {
+      btn.className = "lock-btn interactive";
+      btn.textContent = "Interactive Mode";
+    }
+    document.querySelectorAll("[data-mutates='1']").forEach((el) => {
+      el.disabled = state.readOnlyLock;
+    });
+    const gcBtn = document.getElementById("gc-btn");
+    if (gcBtn) gcBtn.disabled = state.readOnlyLock;
+  }
+
+  function renderOverview(ov) {
+    state.overview = ov;
+    document.getElementById("repo-name-pill").textContent = ov.repo_name || "workspace";
+    document.getElementById("active-branch-pill").textContent = "Branch: " + (ov.active_branch || "main");
+    document.getElementById("head-pill").textContent = ov.head_node_id ? ("HEAD: #" + ov.head_node_id) : "HEAD: none";
+
+    const emptyEl = document.getElementById("empty-onboarding");
+    const showOnboarding = !ov.initialized || (ov.node_count || 0) === 0;
+    emptyEl.style.display = showOnboarding ? "block" : "none";
+
+    document.getElementById("kpi-tokens-saved").textContent = "~" + (ov.total_est_tokens_saved || 0).toLocaleString() + " tokens";
+    document.getElementById("kpi-compression-badge").textContent = (ov.compression_pct || 0) + "% compressed";
+    document.getElementById("kpi-tokens-sub").textContent =
+      (ov.total_raw_chars || 0).toLocaleString() + " raw -> " + (ov.total_emitted_chars || 0).toLocaleString() + " emitted chars";
+
+    const hitRatePct = ((ov.replay_hit_rate || 0) * 100).toFixed(1);
+    document.getElementById("kpi-replay-rate").textContent = hitRatePct + "%";
+    document.getElementById("kpi-replay-hits").textContent = (ov.replay_hits || 0) + " hits";
+    document.getElementById("kpi-replay-sub").textContent = (ov.est_time_saved_ms || 0).toLocaleString() + " ms saved by 0ms replay";
+
+    const counts = ov.event_counts || {};
+    const blocks = counts.policy_block || 0;
+    const guards = counts.loop_guard || 0;
+    document.getElementById("kpi-latency").textContent = (ov.p50_duration_ms || 0) + " / " + (ov.p95_duration_ms || 0) + " ms";
+    document.getElementById("kpi-blocks-badge").textContent = blocks + " blocked";
+    document.getElementById("kpi-safety-sub").textContent =
+      "p50 / p95 latency • " + guards + " loop warning" + (guards === 1 ? "" : "s");
+
+    const totalStorage = (ov.cas_total_bytes || 0) + (ov.db_bytes || 0);
+    document.getElementById("kpi-storage").textContent = formatBytes(totalStorage);
+    document.getElementById("kpi-branches-badge").textContent = (ov.branch_count || 0) + " branch" + ((ov.branch_count || 0) === 1 ? "" : "es");
+    document.getElementById("kpi-storage-sub").textContent =
+      (ov.cas_object_count || 0) + " CAS blobs • " + (ov.node_count || 0) + " checkpoints";
+
+    renderToolCharts(ov.by_tool || {});
+  }
+
+  function renderToolCharts(byTool) {
+    const tools = Object.entries(byTool);
+    const tokenWrap = document.getElementById("chart-token-tools");
+    const slowWrap = document.getElementById("chart-slow-tools");
+
+    const byTokens = [...tools].sort((a, b) => (b[1].est_tokens_saved || 0) - (a[1].est_tokens_saved || 0)).slice(0, 6);
+    const maxTok = Math.max(1, ...byTokens.map(([, v]) => v.est_tokens_saved || 0));
+    if (!byTokens.length || byTokens.every(([, v]) => !v.est_tokens_saved)) {
+      tokenWrap.innerHTML = '<div style="color:var(--text-muted);font-size:12px;">No token savings recorded yet.</div>';
+    } else {
+      tokenWrap.innerHTML = byTokens.map(([name, v]) => {
+        const saved = v.est_tokens_saved || 0;
+        const pct = Math.max(4, Math.round((saved / maxTok) * 100));
+        return `<div class="bar-row">
+          <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;">${esc(name)}</span>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+          <span style="text-align:right;color:var(--text-muted);">~${saved.toLocaleString()} tok</span>
+        </div>`;
+      }).join("");
+    }
+
+    const bySlow = [...tools].filter(([, v]) => (v.calls || 0) > 0)
+      .sort((a, b) => (b[1].p95_duration_ms || 0) - (a[1].p95_duration_ms || 0)).slice(0, 6);
+    const maxMs = Math.max(1, ...bySlow.map(([, v]) => v.p95_duration_ms || 0));
+    if (!bySlow.length) {
+      slowWrap.innerHTML = '<div style="color:var(--text-muted);font-size:12px;">No tool runs recorded yet.</div>';
+    } else {
+      slowWrap.innerHTML = bySlow.map(([name, v]) => {
+        const ms = v.p95_duration_ms || 0;
+        const pct = Math.max(4, Math.round((ms / maxMs) * 100));
+        return `<div class="bar-row">
+          <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;">${esc(name)}</span>
+          <div class="bar-track"><div class="bar-fill slow" style="width:${pct}%"></div></div>
+          <span style="text-align:right;color:var(--text-muted);">${ms} ms</span>
+        </div>`;
+      }).join("");
+    }
+  }
+
+  function renderBranchPills(branches, activeBranch) {
+    const wrap = document.getElementById("branch-pills");
+    const logBranchSelect = document.getElementById("log-branch-select");
+    const prevLogBranch = logBranchSelect.value;
+
+    if (!branches || !branches.length) {
+      wrap.innerHTML = '<span style="font-size:12px;color:var(--text-muted);">main (no checkpoints)</span>';
+      return;
+    }
+
+    wrap.innerHTML = branches.map((br) => {
+      const isActive = br.name === activeBranch;
+      const canDelete = br.name !== "main" && !isActive;
+      return `<span class="branch-pill ${isActive ? "active" : ""}">
+        <button class="branch-switch" data-branch-tip="${br.tip_node_id}" data-branch-name="${esc(br.name)}" title="Switch workspace to tip of ${esc(br.name)} (#${br.tip_node_id})">
+          ${esc(br.name)} <span style="opacity:0.7">#${br.tip_node_id}</span>
+        </button>
+        ${canDelete ? `<button class="branch-del-btn" data-mutates="1" data-del-branch="${esc(br.name)}" aria-label="Delete branch ${esc(br.name)}" title="Delete branch ${esc(br.name)}">&times;</button>` : ""}
+      </span>`;
+    }).join("");
+
+    wrap.querySelectorAll("[data-branch-tip]").forEach((btn) => {
+      btn.onclick = async () => {
+        const tipId = Number(btn.getAttribute("data-branch-tip"));
+        const brName = btn.getAttribute("data-branch-name");
+        if (brName === state.dag.active_branch) {
+          selectNode(tipId);
+          return;
+        }
+        const res = await apiPost("/api/checkout", { checkpoint_id: tipId, branch_name: brName });
+        if (res) {
+          showToast(`Switched to branch '${brName}' (#${tipId})`, "success");
+          await refreshAll(tipId);
+        }
+      };
+    });
+
+    wrap.querySelectorAll("[data-del-branch]").forEach((btn) => {
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        const name = btn.getAttribute("data-del-branch");
+        const ok = await openModal({
+          title: `Delete branch '${name}'?`,
+          desc: `This permanently deletes all DAG checkpoints on '${name}' (historical token metrics are preserved). You can run Clean Up Disk (GC) afterward to reclaim unused blobs.`,
+          confirmLabel: "Delete Branch",
+          danger: true,
+        });
+        if (!ok) return;
+        const res = await apiPost("/api/branch/delete", { name });
+        if (res) {
+          showToast(`Deleted branch '${name}' (${res.deleted_nodes} checkpoints removed)`, "success");
+          await refreshAll();
+        }
+      };
+    });
+
+    logBranchSelect.innerHTML = '<option value="">All Branches</option>' +
+      branches.map((b) => `<option value="${esc(b.name)}">${esc(b.name)}</option>`).join("");
+    if (branches.some((b) => b.name === prevLogBranch)) {
+      logBranchSelect.value = prevLogBranch;
+    }
+    applyLockUI();
+  }
+
+  function nodeColor(node) {
+    if (node.exit_code !== 0) return "#f85149";
+    if (node.has_loop_guard) return "#d29922";
+    if (node.replayed) return "#a371f7";
+    return "#3b82f6";
+  }
+
+  function renderDagSVG(dag) {
+    const svg = document.getElementById("dag-svg");
+    const nodes = dag.nodes || [];
+    if (!nodes.length) {
+      svg.setAttribute("width", "100%");
+      svg.setAttribute("height", "220");
+      svg.innerHTML = '<text x="24" y="50" fill="#8b949e" font-size="13">No execution nodes recorded yet.</text>';
+      return;
+    }
+
+    // Assign lane indices: main = 0, others in order of first appearance
+    const lanes = new Map();
+    lanes.set("main", 0);
+    for (const n of nodes) {
+      const br = n.branch || "main";
+      if (!lanes.has(br)) lanes.set(br, lanes.size);
+    }
+
+    const colW = 86;
+    const laneH = 76;
+    const leftPadding = 28;
+    const maxBranchChars = Math.max(4, ...Array.from(lanes.keys()).map((b) => b.length));
+    const laneLabelGutter = Math.min(160, Math.max(72, Math.round(maxBranchChars * 6.8 + 16)));
+    const padX = leftPadding + laneLabelGutter;
+    const padY = 50;
+    state.dagPadX = padX;
+    state.dagColW = colW;
+    const coords = new Map();
+    nodes.forEach((n, idx) => {
+      const laneIdx = lanes.get(n.branch || "main") || 0;
+      coords.set(n.id, {
+        x: padX + idx * colW,
+        y: padY + laneIdx * laneH,
+        node: n,
+      });
+    });
+
+    const width = Math.max(660, padX + Math.max(0, nodes.length - 1) * colW + 120);
+    const height = Math.max(220, padY * 2 + Math.max(0, lanes.size - 1) * laneH + 46);
+    svg.setAttribute("width", String(width));
+    svg.setAttribute("height", String(height));
+
+    const parts = [];
+    // Lane guide lines + branch labels on left (with dedicated gutter so #1/#2 never overlap or clip)
+    for (const [brName, laneIdx] of lanes.entries()) {
+      const y = padY + laneIdx * laneH;
+      parts.push(`<line x1="${leftPadding}" y1="${y}" x2="${width - 20}" y2="${y}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4"/>`);
+      parts.push(`<text x="${leftPadding}" y="${y - 22}" fill="#8b949e" font-size="11" font-weight="600">${esc(brName)}</text>`);
+    }
+
+    // Connectors
+    for (const n of nodes) {
+      if (!n.parent_id || !coords.has(n.parent_id)) continue;
+      const p = coords.get(n.parent_id);
+      const c = coords.get(n.id);
+      const dx = Math.max(24, (c.x - p.x) * 0.45);
+      const stroke = p.y === c.y ? "#3b475c" : nodeColor(n);
+      parts.push(
+        `<path d="M ${p.x} ${p.y} C ${p.x + dx} ${p.y}, ${c.x - dx} ${c.y}, ${c.x} ${c.y}" ` +
+        `fill="none" stroke="${stroke}" stroke-width="2.2" stroke-opacity="0.85"/>`
+      );
+    }
+
+    // Nodes
+    const tipIds = new Set((dag.branches || []).map((b) => b.tip_node_id));
+    for (const n of nodes) {
+      const { x, y } = coords.get(n.id);
+      const fill = nodeColor(n);
+      const isSelected = n.id === state.selectedNodeId;
+      const isHead = Boolean(n.is_head);
+      const shortTool = (n.tool_name || "").replace("waymark_", "");
+      const ring = isHead
+        ? `<circle cx="${x}" cy="${y}" r="18" fill="none" stroke="#3fb950" stroke-width="2.5"/>`
+        : (isSelected ? `<circle cx="${x}" cy="${y}" r="17" fill="none" stroke="#e6edf3" stroke-width="2"/>` : "");
+      const tipTag = tipIds.has(n.id)
+        ? `<text x="${x}" y="${y - 22}" text-anchor="middle" fill="#79c0ff" font-size="10" font-weight="700">${esc(n.branch)}</text>`
+        : "";
+      const headTag = isHead
+        ? `<text x="${x}" y="${y + 39}" text-anchor="middle" fill="#3fb950" font-size="10" font-weight="700">HEAD</text>`
+        : "";
+      parts.push(
+        `<g class="dag-node-group" data-node-id="${n.id}">
+          <title>#${n.id} [${esc(n.branch)}] ${esc(n.summary)} (${n.duration_ms}ms)</title>
+          ${ring}
+          <circle class="dag-node-circle" cx="${x}" cy="${y}" r="12" fill="${fill}" stroke="#0d1117" stroke-width="2"/>
+          <text x="${x}" y="${y + 4}" text-anchor="middle" fill="#ffffff" font-size="10" font-weight="700">${n.id}</text>
+          ${tipTag}
+          <text x="${x}" y="${y + 26}" text-anchor="middle" fill="#8b949e" font-size="10">${esc(shortTool)}</text>
+          ${headTag}
+        </g>`
+      );
+    }
+
+    svg.innerHTML = parts.join("");
+    svg.querySelectorAll("[data-node-id]").forEach((el) => {
+      el.onclick = () => selectNode(Number(el.getAttribute("data-node-id")));
+    });
+  }
+
+  function centerHeadInGraph() {
+    const wrap = document.getElementById("dag-canvas-wrap");
+    const headId = state.dag.head_node_id;
+    const nodes = state.dag.nodes || [];
+    const idx = nodes.findIndex((n) => n.id === headId);
+    if (idx >= 0) {
+      const padX = state.dagPadX || 120;
+      const colW = state.dagColW || 86;
+      const targetX = Math.max(0, padX + idx * colW - wrap.clientWidth / 2);
+      wrap.scrollTo({ left: targetX, behavior: "smooth" });
+    } else {
+      wrap.scrollLeft = wrap.scrollWidth;
+    }
+  }
+
+  function selectNode(nodeId) {
+    state.selectedNodeId = nodeId;
+    renderDagSVG(state.dag);
+    const node = (state.dag.nodes || []).find((n) => n.id === nodeId);
+    const pill = document.getElementById("inspector-node-pill");
+    const body = document.getElementById("inspector-body");
+    if (!node) {
+      pill.textContent = "Select a node";
+      body.innerHTML = '<div style="color:var(--text-muted);padding:24px 0;text-align:center;">Click any node in the graph to inspect it.</div>';
+      return;
+    }
+    pill.textContent = `#${node.id} • ${node.branch}`;
+    const out = node.output || {};
+    const statusText = node.replayed
+      ? "Cached Replay (0ms)"
+      : (node.exit_code === 0 ? `Success (${node.duration_ms}ms)` : `Exit ${node.exit_code} (${node.duration_ms}ms)`);
+
+    let outputSections = "";
+    if (out.loop_guard) {
+      outputSections += `<div><div class="section-label">Loop Warning</div><pre class="code-box warn-box">${esc(out.loop_guard)}</pre></div>`;
+    }
+    if (out.error) {
+      outputSections += `<div><div class="section-label">Error</div><pre class="code-box err-box">${esc(out.error)}</pre></div>`;
+    }
+    if (out.stdout) {
+      outputSections += `<div><div class="section-label">Stdout</div><pre class="code-box">${esc(out.stdout)}</pre></div>`;
+    }
+    if (out.stderr) {
+      outputSections += `<div><div class="section-label">Stderr</div><pre class="code-box err-box">${esc(out.stderr)}</pre></div>`;
+    }
+    if (out.content !== undefined) {
+      outputSections += `<div><div class="section-label">File Content</div><pre class="code-box">${esc(out.content)}</pre></div>`;
+    }
+    if (out.workspace_delta) {
+      outputSections += `<div><div class="section-label">Workspace Changes</div><pre class="code-box">${esc(out.workspace_delta)}</pre></div>`;
+    }
+    const blobHash = node.blob_hash || out.blob_hash || out.delta_blob_hash;
+    if (blobHash) {
+      outputSections += `<div>
+        <button id="load-blob-btn" class="btn-sm" data-blob="${esc(blobHash)}">Load Full Output from CAS (${esc(blobHash.slice(0, 10))}...)</button>
+        <div id="full-blob-container" style="margin-top:8px;"></div>
+      </div>`;
+    }
+
+    body.innerHTML = `
+      <div>
+        <h3 class="inspector-title">${esc(node.summary)}</h3>
+        <div class="inspector-meta" style="margin-top:6px;">
+          <span class="pill">${esc(node.tool_name)}</span>
+          <span class="pill">${esc(statusText)}</span>
+          <span class="pill">${esc(formatTime(node.ts))}</span>
+        </div>
+      </div>
+      <div class="inspector-actions">
+        <button id="insp-checkout-btn" class="btn-primary btn-sm" data-mutates="1">Restore Workspace Here (Checkout)</button>
+        <button id="insp-branch-btn" class="btn-sm" data-mutates="1">Start New Experiment From Here (Branch)</button>
+        <button id="insp-diff-btn" class="btn-sm">Diff vs. Previous Step</button>
+      </div>
+      <div>
+        <div class="section-label">Arguments</div>
+        <pre class="code-box">${esc(JSON.stringify(node.args || {}, null, 2))}</pre>
+      </div>
+      ${outputSections}
+    `;
+
+    document.getElementById("insp-checkout-btn").onclick = async () => {
+      const res = await apiPost("/api/checkout", { checkpoint_id: node.id });
+      if (res) {
+        showToast(`Workspace restored to checkpoint #${node.id} on branch '${res.branch_name}'`, "success");
+        await refreshAll(node.id);
+      }
+    };
+    document.getElementById("insp-branch-btn").onclick = async () => {
+      const name = await openModal({
+        title: `Start New Experiment From #${node.id}`,
+        desc: "Creates a new timeline branch at this checkpoint without overwriting existing branches.",
+        confirmLabel: "Create Branch",
+        withInput: true,
+        placeholder: "e.g. try-async-fix",
+      });
+      if (!name) return;
+      const res = await apiPost("/api/branch", { name, from_checkpoint_id: node.id });
+      if (res) {
+        showToast(`Created and switched to branch '${res.branch_name}' at #${node.id}`, "success");
+        await refreshAll(node.id);
+      }
+    };
+    document.getElementById("insp-diff-btn").onclick = async () => {
+      switchTab("diffs");
+      const fromSelect = document.getElementById("diff-from-select");
+      const toSelect = document.getElementById("diff-to-select");
+      fromSelect.value = node.parent_id ? String(node.parent_id) : "";
+      toSelect.value = String(node.id);
+      await loadDiff();
+    };
+    const loadBlobBtn = document.getElementById("load-blob-btn");
+    if (loadBlobBtn) {
+      loadBlobBtn.onclick = async () => {
+        const hash = loadBlobBtn.getAttribute("data-blob");
+        loadBlobBtn.disabled = true;
+        loadBlobBtn.textContent = "Loading full CAS blob...";
+        try {
+          const data = await apiGet(`/api/blob/${hash}?full=1`);
+          document.getElementById("full-blob-container").innerHTML =
+            `<div class="section-label">Full Spooled Output (${data.total_lines} lines)</div>` +
+            `<pre class="code-box" style="max-height:360px;">${esc(data.content)}</pre>`;
+          loadBlobBtn.style.display = "none";
+        } catch (err) {
+          showToast(err.message || "Failed to load CAS blob", "error");
+          loadBlobBtn.disabled = false;
+          loadBlobBtn.textContent = "Retry Load Full Output";
+        }
+      };
+    }
+    applyLockUI();
+  }
+
+  function populateDiffSelectors(nodes) {
+    const fromSelect = document.getElementById("diff-from-select");
+    const toSelect = document.getElementById("diff-to-select");
+    const prevFrom = fromSelect.value;
+    const prevTo = toSelect.value;
+
+    const opts = nodes.map((n) => `<option value="${n.id}">#${n.id} [${esc(n.branch)}] ${esc(n.summary.slice(0, 42))}</option>`).join("");
+    fromSelect.innerHTML = '<option value="">(Parent of Target)</option>' + opts;
+    toSelect.innerHTML = '<option value="WORKSPACE">WORKSPACE (Live Files)</option>' + opts;
+
+    if (prevFrom && Array.from(fromSelect.options).some((o) => o.value === prevFrom)) {
+      fromSelect.value = prevFrom;
+    }
+    if (prevTo && Array.from(toSelect.options).some((o) => o.value === prevTo)) {
+      toSelect.value = prevTo;
+    } else if (state.dag.head_node_id) {
+      toSelect.value = String(state.dag.head_node_id);
+    }
+  }
+
+  async function loadDiff() {
+    const fromVal = document.getElementById("diff-from-select").value;
+    const toVal = document.getElementById("diff-to-select").value || "WORKSPACE";
+    const prefix = document.getElementById("diff-prefix-input").value.trim();
+    const params = new URLSearchParams();
+    if (fromVal) params.set("from", fromVal);
+    params.set("to", toVal);
+    if (prefix) params.set("path_prefix", prefix);
+
+    try {
+      const d = await apiGet("/api/diff?" + params.toString());
+      document.getElementById("diff-summary-text").textContent =
+        `#${d.from} -> #${d.to} • +${d.added.length} added, ~${d.modified.length} modified, -${d.removed.length} removed`;
+
+      const fileList = document.getElementById("diff-file-list");
+      const files = [
+        ...d.added.map((f) => ({ path: f, kind: "add", label: "Added" })),
+        ...d.modified.map((f) => ({ path: f, kind: "mod", label: "Mod" })),
+        ...d.removed.map((f) => ({ path: f, kind: "rem", label: "Del" })),
+      ];
+      if (!files.length) {
+        fileList.innerHTML = '<li style="padding:12px;color:var(--text-muted);font-size:12px;">No file differences between these states.</li>';
+        document.getElementById("diff-viewer").innerHTML = '<div style="color:var(--text-muted);padding:18px 8px;">Workspaces are identical.</div>';
+        return;
+      }
+      fileList.innerHTML = files.map((f, i) => `
+        <li class="file-item" data-diff-idx="${i}">
+          <span style="overflow:hidden;text-overflow:ellipsis;">${esc(f.path)}</span>
+          <span class="badge badge-${f.kind}">${f.label}</span>
+        </li>
+      `).join("");
+
+      const binarySet = new Set(d.binary || []);
+      const viewer = document.getElementById("diff-viewer");
+      viewer.innerHTML = files.map((f, i) => {
+        if (binarySet.has(f.path)) {
+          return `<div class="diff-file-block" id="diff-block-${i}">
+            <div class="diff-file-title">${esc(f.path)} <span class="badge badge-bin">Binary</span></div>
+            <div class="diff-line hdr">Binary file changed (unified text diff omitted).</div>
+          </div>`;
+        }
+        const patch = (d.diffs && d.diffs[f.path]) || "";
+        const linesHtml = patch.split("\n").map((ln) => {
+          let cls = "";
+          if (ln.startsWith("+++") || ln.startsWith("---")) cls = "hdr";
+          else if (ln.startsWith("@@")) cls = "hunk";
+          else if (ln.startsWith("+")) cls = "add";
+          else if (ln.startsWith("-")) cls = "del";
+          return `<div class="diff-line ${cls}">${esc(ln)}</div>`;
+        }).join("");
+        return `<div class="diff-file-block" id="diff-block-${i}">
+          <div class="diff-file-title">${esc(f.path)}</div>
+          ${linesHtml || '<div class="diff-line hdr">(Empty file change)</div>'}
+        </div>`;
+      }).join("");
+
+      fileList.querySelectorAll("[data-diff-idx]").forEach((li) => {
+        li.onclick = () => {
+          const target = document.getElementById("diff-block-" + li.getAttribute("data-diff-idx"));
+          if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+        };
+      });
+    } catch (err) {
+      showToast(err.message || "Failed to load diff", "error");
+    }
+  }
+
+  async function refreshLogs() {
+    const params = new URLSearchParams();
+    if (state.logBranch) params.set("branch", state.logBranch);
+    if (state.logEventType) params.set("event_type", state.logEventType);
+    if (state.logQuery) params.set("q", state.logQuery);
+    params.set("limit", "150");
+    try {
+      const data = await apiGet("/api/logs?" + params.toString());
+      const tbody = document.getElementById("logs-tbody");
+      const events = data.events || [];
+      if (!events.length) {
+        tbody.innerHTML = '<tr><td colspan="7" style="color:var(--text-muted);text-align:center;padding:18px;">No matching events found.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = events.map((ev) => {
+        const ckptCell = ev.checkpoint_id
+          ? `<button class="link-btn" data-jump-ckpt="${esc(ev.checkpoint_id)}">#${esc(ev.checkpoint_id)}</button>`
+          : "—";
+        return `<tr>
+          <td style="white-space:nowrap;color:var(--text-muted);">${esc(formatTime(ev.ts))}</td>
+          <td><span class="ev-badge ev-${esc(ev.event_type)}">${esc(ev.event_type)}</span></td>
+          <td style="font-family:var(--mono);">${esc(ev.branch)}</td>
+          <td>${ckptCell}</td>
+          <td style="font-family:var(--mono);">${esc(ev.tool_name)}</td>
+          <td style="white-space:nowrap;color:var(--text-muted);">${ev.duration_ms}ms</td>
+          <td>${esc(ev.summary)}</td>
+        </tr>`;
+      }).join("");
+
+      tbody.querySelectorAll("[data-jump-ckpt]").forEach((btn) => {
+        btn.onclick = () => {
+          const nid = Number(btn.getAttribute("data-jump-ckpt"));
+          switchTab("timeline");
+          selectNode(nid);
+        };
+      });
+    } catch (err) {
+      showToast(err.message || "Failed to refresh logs", "error");
+    }
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-tab") === tabName);
+    });
+    document.querySelectorAll(".tab-pane").forEach((p) => {
+      p.classList.toggle("active", p.id === "tab-" + tabName);
+    });
+  }
+
+  async function refreshAll(preferNodeId = null) {
+    try {
+      const [ov, dag] = await Promise.all([
+        apiGet("/api/overview"),
+        apiGet("/api/dag?limit=250"),
+      ]);
+      state.dag = dag;
+      renderOverview(ov);
+      renderBranchPills(dag.branches || [], dag.active_branch || "main");
+      populateDiffSelectors(dag.nodes || []);
+
+      if (preferNodeId !== null) {
+        state.selectedNodeId = preferNodeId;
+      } else if (state.selectedNodeId === null || !(dag.nodes || []).some((n) => n.id === state.selectedNodeId)) {
+        state.selectedNodeId = dag.head_node_id || (dag.nodes && dag.nodes.length ? dag.nodes[dag.nodes.length - 1].id : null);
+      }
+      renderDagSVG(dag);
+      selectNode(state.selectedNodeId);
+      await refreshLogs();
+    } catch (err) {
+      showToast(err.message || "Failed to load workspace data", "error");
+    }
+  }
+
+  function connectSSE() {
+    const dot = document.getElementById("sse-dot");
+    const label = document.getElementById("sse-label");
+    const source = new EventSource("/api/events");
+
+    source.addEventListener("connected", (ev) => {
+      dot.className = "dot live";
+      label.textContent = "Live Sync";
+      try {
+        state.lastWatermark = JSON.parse(ev.data);
+      } catch (_) {}
+    });
+
+    source.addEventListener("update", async (ev) => {
+      dot.className = "dot live";
+      label.textContent = "Live Sync";
+      try {
+        const nextWm = JSON.parse(ev.data);
+        const prev = state.lastWatermark;
+        state.lastWatermark = nextWm;
+        if (prev && nextWm.max_node_id > prev.max_node_id) {
+          const banner = document.getElementById("agent-banner");
+          banner.classList.add("visible");
+          clearTimeout(state.agentBannerTimer);
+          state.agentBannerTimer = setTimeout(() => banner.classList.remove("visible"), 5000);
+        }
+      } catch (_) {}
+      await refreshAll();
+    });
+
+    source.onerror = () => {
+      dot.className = "dot warn";
+      label.textContent = "Reconnecting...";
+    };
+  }
+
+  function wireUI() {
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.onclick = () => switchTab(btn.getAttribute("data-tab"));
+    });
+    document.getElementById("refresh-btn").onclick = () => refreshAll();
+    document.getElementById("jump-head-btn").onclick = () => centerHeadInGraph();
+    document.getElementById("run-diff-btn").onclick = () => loadDiff();
+
+    document.getElementById("lock-toggle-btn").onclick = () => {
+      state.readOnlyLock = !state.readOnlyLock;
+      applyLockUI();
+      showToast(
+        state.readOnlyLock
+          ? "Read-Only Lock enabled — workspace mutations disabled."
+          : "Interactive Mode enabled.",
+        state.readOnlyLock ? "warn" : "success"
+      );
+    };
+
+    document.getElementById("new-branch-top-btn").onclick = async () => {
+      const headId = state.dag.head_node_id;
+      if (!headId) {
+        showToast("Initialize Waymark first before creating branches.", "warn");
+        return;
+      }
+      const name = await openModal({
+        title: `New Branch From HEAD (#${headId})`,
+        desc: "Create and switch to a new branch starting at your current HEAD checkpoint.",
+        confirmLabel: "Create Branch",
+        withInput: true,
+        placeholder: "e.g. experiment-v2",
+      });
+      if (!name) return;
+      const res = await apiPost("/api/branch", { name, from_checkpoint_id: headId });
+      if (res) {
+        showToast(`Switched to new branch '${res.branch_name}' at #${headId}`, "success");
+        await refreshAll(headId);
+      }
+    };
+
+    document.getElementById("gc-btn").onclick = async () => {
+      const ok = await openModal({
+        title: "Clean Up Unused Disk Space (GC)?",
+        desc: "Removes unreachable tree snapshots and unreferenced CAS blobs (for example from deleted branches). Live branches and spooled logs remain completely intact.",
+        confirmLabel: "Run Garbage Collection",
+        danger: true,
+      });
+      if (!ok) return;
+      const res = await apiPost("/api/gc", {});
+      if (res) {
+        const g = res.gc || {};
+        showToast(
+          `GC reclaimed ${formatBytes(g.reclaimed_bytes || 0)} (${g.removed_blobs || 0} blobs, ${g.removed_trees || 0} trees)`,
+          "success"
+        );
+        await refreshAll();
+      }
+    };
+
+    document.querySelectorAll("#log-filter-pills .filter-pill").forEach((pill) => {
+      pill.onclick = () => {
+        document.querySelectorAll("#log-filter-pills .filter-pill").forEach((p) => p.classList.remove("active"));
+        pill.classList.add("active");
+        state.logEventType = pill.getAttribute("data-ev") || "";
+        refreshLogs();
+      };
+    });
+    document.getElementById("log-branch-select").onchange = (ev) => {
+      state.logBranch = ev.target.value;
+      refreshLogs();
+    };
+    let searchTimer = null;
+    document.getElementById("log-search-input").oninput = (ev) => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        state.logQuery = ev.target.value.trim();
+        refreshLogs();
+      }, 180);
+    };
+  }
+
+  initToken();
+  wireUI();
+  applyLockUI();
+  refreshAll().then(() => centerHeadInGraph());
+  connectSSE();
+})();
+</script>
+</body>
+</html>

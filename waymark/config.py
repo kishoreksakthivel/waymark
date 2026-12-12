@@ -16,6 +16,9 @@ DEFAULT_ERROR_WINDOW_RADIUS = 5
 DEFAULT_MAX_ERROR_WINDOW_LINES = 15
 DEFAULT_MAX_LINE_CHARS = 500
 DEFAULT_REPLAY_DEDUP_MODE = "reference"
+DEFAULT_ENABLE_NDJSON_LOG = False
+DEFAULT_UI_HOST = "127.0.0.1"
+DEFAULT_UI_PORT = 8765
 
 VALID_REPLAY_DEDUP_MODES = frozenset({"reference", "full"})
 
@@ -26,6 +29,7 @@ def _parse_int_setting(
     default: int,
     *,
     minimum: int,
+    maximum: int | None = None,
 ) -> int:
     if key not in data or data[key] is None:
         return default
@@ -34,12 +38,40 @@ def _parse_int_setting(
         raise ValueError(f"Config '{key}' must be an integer, got {type(val).__name__}")
     if val < minimum:
         raise ValueError(f"Config '{key}' must be >= {minimum}, got {val}")
+    if maximum is not None and val > maximum:
+        raise ValueError(f"Config '{key}' must be <= {maximum}, got {val}")
     return val
+
+
+def _parse_bool_setting(
+    data: dict[str, Any],
+    key: str,
+    default: bool,
+) -> bool:
+    if key not in data or data[key] is None:
+        return default
+    val = data[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"Config '{key}' must be a boolean, got {type(val).__name__}")
+    return val
+
+
+def _parse_str_setting(
+    data: dict[str, Any],
+    key: str,
+    default: str,
+) -> str:
+    if key not in data or data[key] is None:
+        return default
+    val = data[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Config '{key}' must be a non-empty string")
+    return val.strip()
 
 
 @dataclass(frozen=True)
 class WaymarkConfig:
-    """Token-saving & slicing configuration loaded lazily from `.waymark/config.json`."""
+    """Token-saving, slicing, and UI observability config loaded from `.waymark/config.json`."""
 
     output_spool_chars: int = DEFAULT_OUTPUT_SPOOL_CHARS
     spool_head_lines: int = DEFAULT_SPOOL_HEAD_LINES
@@ -48,6 +80,9 @@ class WaymarkConfig:
     max_error_window_lines: int = DEFAULT_MAX_ERROR_WINDOW_LINES
     max_line_chars: int = DEFAULT_MAX_LINE_CHARS
     replay_dedup_mode: str = DEFAULT_REPLAY_DEDUP_MODE
+    enable_ndjson_log: bool = DEFAULT_ENABLE_NDJSON_LOG
+    ui_host: str = DEFAULT_UI_HOST
+    ui_port: int = DEFAULT_UI_PORT
 
     def __post_init__(self) -> None:
         if self.output_spool_chars < 1:
@@ -67,6 +102,16 @@ class WaymarkConfig:
                 f"replay_dedup_mode must be one of {sorted(VALID_REPLAY_DEDUP_MODES)}, "
                 f"got {self.replay_dedup_mode!r}"
             )
+        if not isinstance(self.enable_ndjson_log, bool):
+            raise ValueError("enable_ndjson_log must be a boolean")
+        if not isinstance(self.ui_host, str) or not self.ui_host.strip():
+            raise ValueError("ui_host must be a non-empty string")
+        if (
+            isinstance(self.ui_port, bool)
+            or not isinstance(self.ui_port, int)
+            or not (0 <= self.ui_port <= 65535)
+        ):
+            raise ValueError("ui_port must be an integer between 0 and 65535")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> WaymarkConfig:
@@ -104,6 +149,13 @@ class WaymarkConfig:
                 data, "max_line_chars", DEFAULT_MAX_LINE_CHARS, minimum=1
             ),
             replay_dedup_mode=mode_raw,
+            enable_ndjson_log=_parse_bool_setting(
+                data, "enable_ndjson_log", DEFAULT_ENABLE_NDJSON_LOG
+            ),
+            ui_host=_parse_str_setting(data, "ui_host", DEFAULT_UI_HOST),
+            ui_port=_parse_int_setting(
+                data, "ui_port", DEFAULT_UI_PORT, minimum=0, maximum=65535
+            ),
         )
 
     @classmethod
@@ -141,4 +193,7 @@ class WaymarkConfig:
             "max_error_window_lines": self.max_error_window_lines,
             "max_line_chars": self.max_line_chars,
             "replay_dedup_mode": self.replay_dedup_mode,
+            "enable_ndjson_log": self.enable_ndjson_log,
+            "ui_host": self.ui_host,
+            "ui_port": self.ui_port,
         }

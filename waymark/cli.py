@@ -257,7 +257,7 @@ def _cmd_checkout(args: argparse.Namespace, workspace: Path) -> int:
         return 1
     with WaymarkEngine(workspace) as engine:
         try:
-            res = engine.dag.checkout(args.node_id, branch_name=args.branch)
+            res = engine.checkout(args.node_id, branch_name=args.branch)
         except (NodeNotFoundError, TreeNotFoundError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
@@ -318,7 +318,7 @@ def _cmd_branch(args: argparse.Namespace, workspace: Path) -> int:
                 return 1
             target_branch = args.name.strip()
             try:
-                deleted_count = engine.dag.delete_branch(target_branch)
+                deleted_count = engine.delete_branch(target_branch)
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 1
@@ -344,7 +344,7 @@ def _cmd_branch(args: argparse.Namespace, workspace: Path) -> int:
             print("Error: Cannot create branch with no HEAD node.", file=sys.stderr)
             return 1
         try:
-            res = engine.dag.checkout(target_id, branch_name=args.name)
+            res = engine.create_branch(args.name, from_checkpoint_id=target_id)
         except (NodeNotFoundError, TreeNotFoundError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
@@ -432,7 +432,7 @@ def _cmd_gc(_args: argparse.Namespace, workspace: Path) -> int:
     if not _require_initialized(workspace):
         return 1
     with WaymarkEngine(workspace) as engine:
-        stats = engine.dag.gc()
+        stats = engine.gc()
         print(
             f"GC complete:\n"
             f"  live_nodes:      {stats['live_nodes']}\n"
@@ -471,6 +471,89 @@ def _cmd_stats(args: argparse.Namespace, workspace: Path) -> int:
             f"  total_est_tokens_saved: ~{stats['total_est_tokens_saved']}"
         )
     return 0
+
+
+def _cmd_metrics(args: argparse.Namespace, workspace: Path) -> int:
+    if not _require_initialized(workspace):
+        return 1
+    with WaymarkEngine(workspace) as engine:
+        metrics = engine.get_metrics(branch=args.branch)
+        if args.json:
+            print(json.dumps(metrics, indent=2, ensure_ascii=False))
+            return 0
+
+        scope = f"branch [{args.branch}]" if args.branch else "all branches"
+        ev = metrics["event_counts"]
+        print(
+            f"Waymark Metrics ({scope}):\n"
+            f"  Tokens saved:     ~{metrics['total_est_tokens_saved']} "
+            f"({metrics['compression_pct']}% compressed: "
+            f"{metrics['total_raw_chars']} -> {metrics['total_emitted_chars']} chars)\n"
+            f"  Cache replay:     {metrics['replay_hits']}/{metrics['total_calls']} "
+            f"({metrics['replay_hit_rate'] * 100:.1f}% hits, "
+            f"~{metrics['est_time_saved_ms']}ms saved)\n"
+            f"  Latency:          avg={metrics['avg_duration_ms']}ms, "
+            f"p50={metrics['p50_duration_ms']}ms, p95={metrics['p95_duration_ms']}ms\n"
+            f"  Events & errors:  total={metrics['total_events']}, "
+            f"exec={ev.get('tool_exec', 0)}, replay={ev.get('replay_hit', 0)}, "
+            f"blocked={ev.get('policy_block', 0)}, loop_guard={ev.get('loop_guard', 0)}, "
+            f"error_rate={metrics['error_rate'] * 100:.1f}%\n"
+            f"  Storage:          CAS={_format_bytes(metrics['cas_total_bytes'])} "
+            f"({metrics['cas_object_count']} blobs), DB={_format_bytes(metrics['db_bytes'])}, "
+            f"branches={metrics['branch_count']}, nodes={metrics['node_count']} "
+            f"(active={metrics['active_branch']})"
+        )
+    return 0
+
+
+def _cmd_logs(args: argparse.Namespace, workspace: Path) -> int:
+    if not _require_initialized(workspace):
+        return 1
+    if args.limit < 1:
+        print("Error: --limit must be >= 1.", file=sys.stderr)
+        return 1
+    with WaymarkEngine(workspace) as engine:
+        events = engine.get_logs(
+            branch=args.branch,
+            event_type=args.event_type,
+            limit=args.limit,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {"ok": True, "events": events, "count": len(events)},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if not events:
+            print("No structured events recorded yet.")
+            return 0
+
+        for ev in events:
+            ckpt = f" #{ev['checkpoint_id']}" if ev.get("checkpoint_id") else ""
+            verdict = f" [{ev['policy_verdict']}]" if ev.get("policy_verdict") == "deny" else ""
+            exit_part = f" exit={ev['exit_code']}" if ev.get("exit_code") is not None else ""
+            print(
+                f"{ev['ts']} [{ev['event_type']}] [{ev['branch']}] "
+                f"{ev['tool_name']}{ckpt}{verdict}{exit_part} "
+                f"({ev['duration_ms']}ms) - {ev['summary']}"
+            )
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace, workspace: Path) -> int:
+    from waymark.ui_server import serve_ui
+
+    return serve_ui(
+        workspace,
+        host=args.host,
+        port=args.port,
+        strict_port=args.strict_port,
+        no_open=args.no_open,
+    )
 
 
 def _cmd_mcp(_args: argparse.Namespace, workspace: Path) -> int:
@@ -645,6 +728,77 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit telemetry summary as JSON.",
     )
     p_stats.set_defaults(func=_cmd_stats)
+
+    p_metrics = subparsers.add_parser(
+        "metrics",
+        help="Show aggregated token savings, latency percentiles, event counts, and storage footprint.",
+    )
+    p_metrics.add_argument(
+        "--branch",
+        default=None,
+        help="Filter telemetry and event metrics to a single branch name.",
+    )
+    p_metrics.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit metrics summary as JSON.",
+    )
+    p_metrics.set_defaults(func=_cmd_metrics)
+
+    p_logs = subparsers.add_parser(
+        "logs",
+        help="Inspect structured observability events from event_log.",
+    )
+    p_logs.add_argument(
+        "--branch",
+        default=None,
+        help="Filter logs to a single branch name.",
+    )
+    p_logs.add_argument(
+        "--type",
+        dest="event_type",
+        default=None,
+        help="Filter by event_type (e.g. tool_exec, replay_hit, policy_block, loop_guard, checkout, gc).",
+    )
+    p_logs.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum number of recent events to display (default: 50).",
+    )
+    p_logs.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit event log entries as JSON.",
+    )
+    p_logs.set_defaults(func=_cmd_logs)
+
+    p_ui = subparsers.add_parser(
+        "ui",
+        help="Launch the GitUp-style localhost observability & time-travel web GUI.",
+    )
+    p_ui.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Localhost HTTP port (default: ui_port in .waymark/config.json or 8765).",
+    )
+    p_ui.add_argument(
+        "--host",
+        default=None,
+        help="Bind host address (default: ui_host in .waymark/config.json or 127.0.0.1).",
+    )
+    p_ui.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not automatically open the browser tab on startup.",
+    )
+    p_ui.add_argument(
+        "--strict-port",
+        action="store_true",
+        help="Fail immediately if the requested port is in use instead of incrementing.",
+    )
+    p_ui.set_defaults(func=_cmd_ui)
 
     p_mcp = subparsers.add_parser(
         "mcp",
