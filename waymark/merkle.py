@@ -780,7 +780,26 @@ class WorkspaceMerkle:
         except UnicodeDecodeError:
             return None
 
-    def diff_trees(self, tree_a: str, tree_b: str) -> dict[str, Any]:
+    @staticmethod
+    def _matches_path_prefix(rel_posix: str, path_prefix: str | None) -> bool:
+        """Return True if *rel_posix* matches *path_prefix* (or when *path_prefix* is None/empty)."""
+        if not path_prefix:
+            return True
+        norm = path_prefix.replace("\\", "/").lstrip("/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        clean = norm.rstrip("/")
+        if not clean:
+            return True
+        return rel_posix == clean or rel_posix.startswith(clean + "/")
+
+    def diff_trees(
+        self,
+        tree_a: str,
+        tree_b: str,
+        *,
+        path_prefix: str | None = None,
+    ) -> dict[str, Any]:
         """Compute structural changes and unified diffs between *tree_a* and *tree_b*."""
         entries_a = self.get_tree_entries(tree_a)
         entries_b = self.get_tree_entries(tree_b)
@@ -792,6 +811,8 @@ class WorkspaceMerkle:
         binary: list[str] = []
 
         for rel_posix in sorted(set(entries_a) | set(entries_b)):
+            if not self._matches_path_prefix(rel_posix, path_prefix):
+                continue
             sha_a = entries_a.get(rel_posix)
             sha_b = entries_b.get(rel_posix)
 
@@ -851,3 +872,29 @@ class WorkspaceMerkle:
             "diffs": diffs,
             "binary": binary,
         }
+
+
+def format_tree_diff(diff: dict[str, Any], *, label: str = "workspace_delta") -> str:
+    """Format a `diff_trees` payload as a compact change summary with unified diff hunks."""
+    added = diff.get("added", [])
+    removed = diff.get("removed", [])
+    modified = diff.get("modified", [])
+    binary = diff.get("binary", [])
+    diffs = diff.get("diffs", {})
+
+    lines: list[str] = [
+        f"[waymark:{label} added={len(added)} modified={len(modified)} removed={len(removed)}]"
+    ]
+    if added:
+        lines.append(f"Added: {', '.join(added)}")
+    if removed:
+        lines.append(f"Removed: {', '.join(removed)}")
+    if modified:
+        lines.append(f"Modified: {', '.join(modified)}")
+    if binary:
+        lines.append(f"Binary: {', '.join(binary)}")
+    for rel_path in sorted(diffs):
+        patch = diffs[rel_path]
+        if patch:
+            lines.append(patch)
+    return "\n".join(lines)

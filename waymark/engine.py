@@ -11,9 +11,15 @@ from pathlib import Path
 from typing import Any
 
 from waymark.cas import atomic_write_bytes, safe_unlink
+from waymark.config import WaymarkConfig
 from waymark.dag import ExecutionDAG
-from waymark.merkle import DEFAULT_MAX_FILE_SIZE_BYTES, WorkspaceMerkle
+from waymark.merkle import DEFAULT_MAX_FILE_SIZE_BYTES, WorkspaceMerkle, format_tree_diff
 from waymark.policy import CapabilityPolicy
+from waymark.slicer import (
+    format_replay_hit_pointer,
+    read_cas_slice,
+    spool_output,
+)
 
 DEFAULT_WAYMARKIGNORE = "\n".join(
     [
@@ -46,6 +52,63 @@ def _decode_subprocess_output(data: str | bytes | None) -> str:
     if isinstance(data, bytes):
         return data.decode("utf-8", errors="replace")
     return data
+
+
+def normalize_command(command: str) -> str:
+    """Collapse unquoted whitespace runs in *command* while preserving quoted literals."""
+    tokens: list[str] = []
+    quote: str | None = None
+    in_space = False
+    s = command.strip()
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if quote is not None:
+            tokens.append(ch)
+            if ch == quote:
+                quote = None
+            elif quote == '"' and ch == "\\" and i + 1 < n and s[i + 1] == '"':
+                tokens.append(s[i + 1])
+                i += 1
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            in_space = False
+            tokens.append(ch)
+            i += 1
+            continue
+        if ch.isspace():
+            if not in_space:
+                tokens.append(" ")
+                in_space = True
+            i += 1
+            continue
+        in_space = False
+        tokens.append(ch)
+        i += 1
+    return "".join(tokens).strip()
+
+
+def parse_checkpoint_id(checkpoint_id: str | int) -> int:
+    """Parse a checkpoint / node identifier (`'5'`, `'#5'`, or `5`) into a positive integer."""
+    if isinstance(checkpoint_id, bool):
+        raise ValueError(f"Invalid checkpoint_id: {checkpoint_id!r}")
+    if isinstance(checkpoint_id, int):
+        node_id = checkpoint_id
+    elif isinstance(checkpoint_id, str):
+        cleaned = checkpoint_id.strip()
+        if cleaned.startswith("#"):
+            cleaned = cleaned[1:].strip()
+        if not cleaned or not cleaned.isdigit():
+            raise ValueError(f"Invalid checkpoint_id: {checkpoint_id!r}")
+        node_id = int(cleaned)
+    else:
+        raise ValueError(f"Invalid checkpoint_id: {checkpoint_id!r}")
+    if node_id < 1:
+        raise ValueError(f"checkpoint_id must be >= 1, got {node_id}")
+    return node_id
 
 
 class WaymarkEngine:
@@ -99,6 +162,109 @@ class WaymarkEngine:
             self.workspace_root, auto_create=False
         )
         return self.policy
+
+    def get_config(self) -> WaymarkConfig:
+        """Lazily load `.waymark/config.json`, falling back to defaults if missing."""
+        return WaymarkConfig.from_workspace(self.workspace_root)
+
+    def reload_config(self) -> WaymarkConfig:
+        """Reload `.waymark/config.json` from disk."""
+        return self.get_config()
+
+    def _effective_spool_chars(
+        self,
+        *,
+        tool_name: str,
+        command: str | None = None,
+        path: str | None = None,
+    ) -> tuple[int, WaymarkConfig]:
+        """Resolve `max_output_chars` precedence: Policy rule -> config.json -> 4000."""
+        cfg = self.get_config()
+        policy_limit = self.policy.get_max_output_chars(
+            tool_name=tool_name,
+            command=command,
+            path=path,
+        )
+        effective = policy_limit if policy_limit is not None else cfg.output_spool_chars
+        return effective, cfg
+
+    def _compute_workspace_delta(
+        self,
+        *,
+        pre_tree_hash: str,
+        post_tree_hash: str,
+        effective_spool_chars: int,
+        config: WaymarkConfig,
+    ) -> tuple[str | None, str | None, int, int]:
+        """Return `(delta_text, delta_blob_hash, raw_chars, emitted_chars)` when trees differ."""
+        if pre_tree_hash == post_tree_hash:
+            return None, None, 0, 0
+        diff = self.merkle.diff_trees(pre_tree_hash, post_tree_hash)
+        raw_delta = format_tree_diff(diff, label="workspace_delta")
+        spool_res = spool_output(
+            raw_delta,
+            self.merkle.cas,
+            effective_spool_chars=effective_spool_chars,
+            exit_code=0,
+            config=config,
+        )
+        return (
+            spool_res.text,
+            spool_res.blob_hash,
+            spool_res.raw_chars,
+            spool_res.emitted_chars,
+        )
+
+    def _finalize_write_mutation(
+        self,
+        *,
+        tool_name: str,
+        args_json: str,
+        args_hash: str,
+        pre_tree_hash: str,
+        post_tree_hash: str,
+        payload: dict[str, Any],
+        effective_spool_chars: int,
+        config: WaymarkConfig,
+        started_at: float,
+    ) -> dict[str, Any]:
+        """Attach Merkle post-mutation delta (spooled if large) and commit DAG + ledger."""
+        delta_text, delta_blob_hash, d_raw, d_emit = self._compute_workspace_delta(
+            pre_tree_hash=pre_tree_hash,
+            post_tree_hash=post_tree_hash,
+            effective_spool_chars=effective_spool_chars,
+            config=config,
+        )
+        mech = "passthrough"
+        raw_chars: int | None = None
+        emitted_chars: int | None = None
+        if delta_text is not None:
+            payload["workspace_delta"] = delta_text
+            if delta_blob_hash is not None:
+                payload["delta_blob_hash"] = delta_blob_hash
+                payload["raw_chars"] = d_raw
+                payload["emitted_chars"] = d_emit
+                mech = "cas_spool"
+            else:
+                mech = "merkle_diff"
+            raw_chars = d_raw
+            emitted_chars = d_emit
+
+        return self._record_result(
+            tool_name=tool_name,
+            args_json=args_json,
+            args_hash=args_hash,
+            pre_tree_hash=pre_tree_hash,
+            post_tree_hash=post_tree_hash,
+            output_payload=payload,
+            exit_code=0,
+            effect_kind="direct_write",
+            is_deterministic=True,
+            started_at=started_at,
+            ledger_mechanism=mech,
+            ledger_raw_chars=raw_chars,
+            ledger_emitted_chars=emitted_chars,
+        )
 
     def init(self, force: bool = False) -> dict[str, Any]:
         """Initialize `.waymark/`, default `policy.json`, `.waymarkignore`, and root node."""
@@ -201,6 +367,8 @@ class WaymarkEngine:
         args_hash: str,
         pre_tree_hash: str,
         effect_kind: str,
+        expand: bool = False,
+        config: WaymarkConfig | None = None,
     ) -> dict[str, Any] | None:
         if not self.replay_enabled:
             return None
@@ -209,24 +377,172 @@ class WaymarkEngine:
         if hit is None:
             return None
 
+        cfg = config if config is not None else self.get_config()
+        active_branch = self.dag.get_active_branch()
+        already_on_branch = self.dag.has_branch_emitted_replay(
+            active_branch, pre_tree_hash, tool_name, args_hash
+        )
+
         post_tree_hash = hit["post_tree_hash"]
         if post_tree_hash != pre_tree_hash:
             self.merkle.restore_tree(post_tree_hash, base_tree_hash=pre_tree_hash)
 
+        hit_out = dict(hit["output"])
+        if "raw_chars" in hit_out and isinstance(hit_out["raw_chars"], int):
+            orig_raw_chars = int(hit_out["raw_chars"])
+        elif tool_name == "fs_read":
+            orig_raw_chars = len(str(hit_out.get("content", "")))
+        elif tool_name == "shell_exec":
+            orig_raw_chars = (
+                len(str(hit_out.get("stdout", "")))
+                + len(str(hit_out.get("stderr", "")))
+                + len(str(hit_out.get("workspace_delta", "")))
+            )
+        else:
+            delta_text = hit_out.get("workspace_delta")
+            orig_raw_chars = (
+                len(str(delta_text)) if delta_text is not None else len(hit["output_json"])
+            )
+
+        if already_on_branch and cfg.replay_dedup_mode == "reference" and not expand:
+            pointer, _ = format_replay_hit_pointer(
+                checkpoint_id=hit["node_id"],
+                raw_chars=orig_raw_chars,
+                status="unchanged",
+            )
+            ref_payload: dict[str, Any] = {
+                "ok": bool(hit_out.get("ok", True)),
+                "exit_code": int(hit_out.get("exit_code", 0)),
+                "replay_ref": True,
+                "raw_chars": orig_raw_chars,
+                "emitted_chars": len(pointer),
+            }
+            if "blob_hash" in hit_out:
+                ref_payload["blob_hash"] = hit_out["blob_hash"]
+
+            if tool_name == "fs_read":
+                ref_payload.update(
+                    {
+                        "path": hit_out.get("path"),
+                        "content": pointer,
+                        "total_lines": hit_out.get("total_lines", 0),
+                        "start_line": hit_out.get("start_line", 0),
+                        "end_line": hit_out.get("end_line", 0),
+                    }
+                )
+            elif tool_name == "shell_exec":
+                ref_payload.update(
+                    {
+                        "command": hit_out.get("command"),
+                        "stdout": pointer,
+                        "stderr": "",
+                        "timed_out": bool(hit_out.get("timed_out", False)),
+                    }
+                )
+            else:
+                if "path" in hit_out:
+                    ref_payload["path"] = hit_out["path"]
+                if "bytes_written" in hit_out:
+                    ref_payload["bytes_written"] = hit_out["bytes_written"]
+                if "replacements" in hit_out:
+                    ref_payload["replacements"] = hit_out["replacements"]
+                ref_payload["message"] = pointer
+
+            node_id = self.dag.record_node(
+                tool_name=tool_name,
+                args_json=args_json,
+                args_hash=args_hash,
+                pre_tree_hash=pre_tree_hash,
+                post_tree_hash=post_tree_hash,
+                output_json=json.dumps(ref_payload, separators=(",", ":")),
+                exit_code=hit["exit_code"],
+                effect_kind=effect_kind,
+                is_deterministic=True,
+                duration_ms=0,
+                replayed=True,
+            )
+            self.dag.record_token_ledger(
+                branch=active_branch,
+                checkpoint_id=str(node_id),
+                tool_name=tool_name,
+                mechanism="replay_ref",
+                raw_chars=orig_raw_chars,
+                emitted_chars=len(pointer),
+            )
+            ref_payload.update(
+                {
+                    "node_id": node_id,
+                    "replayed_from_node_id": hit["node_id"],
+                    "replayed": True,
+                    "duration_ms": 0,
+                    "pre_tree_hash": pre_tree_hash,
+                    "post_tree_hash": post_tree_hash,
+                }
+            )
+            return ref_payload
+
+        # Expand previously spooled output from CAS if caller explicitly set expand=True.
+        if expand and hit_out.get("spooled") and isinstance(hit_out.get("blob_hash"), str):
+            raw_blob_text = self.merkle.cas.get_text(hit_out["blob_hash"])
+            if tool_name == "fs_read":
+                hit_out["content"] = raw_blob_text
+                hit_out["spooled"] = False
+                hit_out["expanded"] = True
+                hit_out["emitted_chars"] = len(raw_blob_text)
+            elif tool_name == "shell_exec":
+                stream_kind = hit_out.get("spooled_stream", "stdout")
+                if stream_kind == "stderr":
+                    hit_out["stderr"] = raw_blob_text
+                else:
+                    hit_out["stdout"] = raw_blob_text
+                    if stream_kind == "combined":
+                        hit_out["stderr"] = ""
+                hit_out["spooled"] = False
+                hit_out["expanded"] = True
+                hit_out["emitted_chars"] = len(str(hit_out.get("stdout", ""))) + len(
+                    str(hit_out.get("stderr", ""))
+                )
+
+        if expand and isinstance(hit_out.get("delta_blob_hash"), str):
+            hit_out["workspace_delta"] = self.merkle.cas.get_text(
+                hit_out["delta_blob_hash"]
+            )
+
+        stored_json = json.dumps(hit_out, separators=(",", ":"))
         node_id = self.dag.record_node(
             tool_name=tool_name,
             args_json=args_json,
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
             post_tree_hash=post_tree_hash,
-            output_json=hit["output_json"],
+            output_json=stored_json,
             exit_code=hit["exit_code"],
             effect_kind=effect_kind,
             is_deterministic=True,
             duration_ms=0,
             replayed=True,
         )
-        result = dict(hit["output"])
+
+        if hit_out.get("spooled") or hit_out.get("delta_blob_hash"):
+            mech = "cas_spool"
+            emitted_chars = int(hit_out.get("emitted_chars", orig_raw_chars))
+        elif pre_tree_hash != post_tree_hash:
+            mech = "merkle_diff"
+            emitted_chars = orig_raw_chars
+        else:
+            mech = "passthrough"
+            emitted_chars = orig_raw_chars
+
+        self.dag.record_token_ledger(
+            branch=active_branch,
+            checkpoint_id=str(node_id),
+            tool_name=tool_name,
+            mechanism=mech,
+            raw_chars=orig_raw_chars,
+            emitted_chars=emitted_chars,
+        )
+
+        result = dict(hit_out)
         result.update(
             {
                 "node_id": node_id,
@@ -252,21 +568,39 @@ class WaymarkEngine:
         effect_kind: str,
         is_deterministic: bool,
         started_at: float,
+        ledger_mechanism: str = "passthrough",
+        ledger_raw_chars: int | None = None,
+        ledger_emitted_chars: int | None = None,
     ) -> dict[str, Any]:
         duration_ms = int(round((time.perf_counter() - started_at) * 1000))
+        output_json = json.dumps(output_payload, separators=(",", ":"))
         node_id = self.dag.record_node(
             tool_name=tool_name,
             args_json=args_json,
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
             post_tree_hash=post_tree_hash,
-            output_json=json.dumps(output_payload, separators=(",", ":")),
+            output_json=output_json,
             exit_code=exit_code,
             effect_kind=effect_kind,
             is_deterministic=is_deterministic,
             duration_ms=duration_ms,
             replayed=False,
         )
+
+        raw_val = len(output_json) if ledger_raw_chars is None else ledger_raw_chars
+        emitted_val = (
+            raw_val if ledger_emitted_chars is None else ledger_emitted_chars
+        )
+        self.dag.record_token_ledger(
+            branch=self.dag.get_active_branch(),
+            checkpoint_id=str(node_id),
+            tool_name=tool_name,
+            mechanism=ledger_mechanism,
+            raw_chars=raw_val,
+            emitted_chars=emitted_val,
+        )
+
         return {
             **output_payload,
             "node_id": node_id,
@@ -281,8 +615,10 @@ class WaymarkEngine:
         path: str,
         start_line: int | None = None,
         end_line: int | None = None,
+        *,
+        expand: bool = False,
     ) -> dict[str, Any]:
-        """Read a UTF-8 file inside the workspace with policy checks and deterministic replay."""
+        """Read a UTF-8 file inside the workspace with policy checks, spooling, and replay."""
         resolved_path, rel_posix = self.policy.check_read(path)
         if start_line is not None and start_line < 1:
             raise ValueError("start_line must be >= 1")
@@ -299,6 +635,9 @@ class WaymarkEngine:
             {"end_line": end_line, "path": rel_posix, "start_line": start_line}
         )
         pre_tree_hash = self.merkle.snapshot()
+        effective_spool_chars, cfg = self._effective_spool_chars(
+            tool_name="fs_read", path=rel_posix
+        )
 
         replayed = self._try_replay(
             tool_name="fs_read",
@@ -306,17 +645,20 @@ class WaymarkEngine:
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
             effect_kind="read",
+            expand=expand,
+            config=cfg,
         )
         if replayed is not None:
             return replayed
 
         t0 = time.perf_counter()
         if not resolved_path.is_file():
+            err_msg = f"File not found: {rel_posix}"
             payload = {
                 "ok": False,
                 "exit_code": 1,
                 "path": rel_posix,
-                "error": f"File not found: {rel_posix}",
+                "error": err_msg,
             }
             return self._record_result(
                 tool_name="fs_read",
@@ -329,6 +671,9 @@ class WaymarkEngine:
                 effect_kind="read",
                 is_deterministic=True,
                 started_at=t0,
+                ledger_mechanism="passthrough",
+                ledger_raw_chars=len(err_msg),
+                ledger_emitted_chars=len(err_msg),
             )
 
         try:
@@ -337,11 +682,12 @@ class WaymarkEngine:
                 raise UnicodeDecodeError("utf-8", raw_bytes, 0, 1, "NUL byte present")
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
+            err_msg = f"File is not valid UTF-8 text: {rel_posix}"
             payload = {
                 "ok": False,
                 "exit_code": 1,
                 "path": rel_posix,
-                "error": f"File is not valid UTF-8 text: {rel_posix}",
+                "error": err_msg,
             }
             return self._record_result(
                 tool_name="fs_read",
@@ -354,6 +700,9 @@ class WaymarkEngine:
                 effect_kind="read",
                 is_deterministic=True,
                 started_at=t0,
+                ledger_mechanism="passthrough",
+                ledger_raw_chars=len(err_msg),
+                ledger_emitted_chars=len(err_msg),
             )
 
         lines = text.splitlines(keepends=True)
@@ -370,6 +719,7 @@ class WaymarkEngine:
             actual_start = (start_line or 1) if sliced else 0
             actual_end = s_idx + len(sliced) if sliced else 0
 
+        raw_chars = len(selected)
         payload = {
             "ok": True,
             "exit_code": 0,
@@ -379,6 +729,30 @@ class WaymarkEngine:
             "start_line": actual_start,
             "end_line": actual_end,
         }
+        mech = "passthrough"
+        emitted_chars = raw_chars
+
+        if not expand and raw_chars > effective_spool_chars:
+            spool_res = spool_output(
+                selected,
+                self.merkle.cas,
+                effective_spool_chars=effective_spool_chars,
+                exit_code=0,
+                config=cfg,
+            )
+            if spool_res.spooled:
+                payload.update(
+                    {
+                        "content": spool_res.text,
+                        "spooled": True,
+                        "blob_hash": spool_res.blob_hash,
+                        "raw_chars": spool_res.raw_chars,
+                        "emitted_chars": spool_res.emitted_chars,
+                    }
+                )
+                mech = "cas_spool"
+                emitted_chars = spool_res.emitted_chars
+
         return self._record_result(
             tool_name="fs_read",
             args_json=args_json,
@@ -390,15 +764,23 @@ class WaymarkEngine:
             effect_kind="read",
             is_deterministic=True,
             started_at=t0,
+            ledger_mechanism=mech,
+            ledger_raw_chars=raw_chars,
+            ledger_emitted_chars=emitted_chars,
         )
 
-    def fs_write(self, path: str, content: str) -> dict[str, Any]:
+    def fs_write(
+        self, path: str, content: str, *, expand: bool = False
+    ) -> dict[str, Any]:
         """Atomically write UTF-8 *content* to *path* inside the workspace."""
         resolved_path, rel_posix = self.policy.check_write(path)
         args_json, args_hash = canonicalize_args(
             {"content": content, "path": rel_posix}
         )
         pre_tree_hash = self.merkle.snapshot()
+        effective_spool_chars, cfg = self._effective_spool_chars(
+            tool_name="fs_write", path=rel_posix
+        )
 
         replayed = self._try_replay(
             tool_name="fs_write",
@@ -406,6 +788,8 @@ class WaymarkEngine:
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
             effect_kind="direct_write",
+            expand=expand,
+            config=cfg,
         )
         if replayed is not None:
             return replayed
@@ -434,32 +818,36 @@ class WaymarkEngine:
         data = content.encode("utf-8")
         atomic_write_bytes(resolved_path, data)
         post_tree_hash = self.merkle.snapshot()
-        payload = {
+        payload: dict[str, Any] = {
             "ok": True,
             "exit_code": 0,
             "path": rel_posix,
             "bytes_written": len(data),
         }
-        return self._record_result(
+        return self._finalize_write_mutation(
             tool_name="fs_write",
             args_json=args_json,
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
             post_tree_hash=post_tree_hash,
-            output_payload=payload,
-            exit_code=0,
-            effect_kind="direct_write",
-            is_deterministic=True,
+            payload=payload,
+            effective_spool_chars=effective_spool_chars,
+            config=cfg,
             started_at=t0,
         )
 
-    def fs_patch(self, path: str, search: str, replace: str) -> dict[str, Any]:
+    def fs_patch(
+        self, path: str, search: str, replace: str, *, expand: bool = False
+    ) -> dict[str, Any]:
         """Apply an exact deterministic single/multi-match replacement to *path*."""
         resolved_path, rel_posix = self.policy.check_write(path)
         args_json, args_hash = canonicalize_args(
             {"path": rel_posix, "replace": replace, "search": search}
         )
         pre_tree_hash = self.merkle.snapshot()
+        effective_spool_chars, cfg = self._effective_spool_chars(
+            tool_name="fs_patch", path=rel_posix
+        )
 
         replayed = self._try_replay(
             tool_name="fs_patch",
@@ -467,6 +855,8 @@ class WaymarkEngine:
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
             effect_kind="direct_write",
+            expand=expand,
+            config=cfg,
         )
         if replayed is not None:
             return replayed
@@ -562,30 +952,32 @@ class WaymarkEngine:
         updated = original.replace(search, replace)
         atomic_write_bytes(resolved_path, updated.encode("utf-8"))
         post_tree_hash = self.merkle.snapshot()
-        payload = {
+        payload: dict[str, Any] = {
             "ok": True,
             "exit_code": 0,
             "path": rel_posix,
             "replacements": occurrences,
         }
-        return self._record_result(
+        return self._finalize_write_mutation(
             tool_name="fs_patch",
             args_json=args_json,
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
             post_tree_hash=post_tree_hash,
-            output_payload=payload,
-            exit_code=0,
-            effect_kind="direct_write",
-            is_deterministic=True,
+            payload=payload,
+            effective_spool_chars=effective_spool_chars,
+            config=cfg,
             started_at=t0,
         )
 
-    def fs_delete(self, path: str) -> dict[str, Any]:
+    def fs_delete(self, path: str, *, expand: bool = False) -> dict[str, Any]:
         """Delete a single file inside the workspace and record the post-tree snapshot."""
         resolved_path, rel_posix = self.policy.check_write(path)
         args_json, args_hash = canonicalize_args({"path": rel_posix})
         pre_tree_hash = self.merkle.snapshot()
+        effective_spool_chars, cfg = self._effective_spool_chars(
+            tool_name="fs_delete", path=rel_posix
+        )
 
         replayed = self._try_replay(
             tool_name="fs_delete",
@@ -593,6 +985,8 @@ class WaymarkEngine:
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
             effect_kind="direct_write",
+            expand=expand,
+            config=cfg,
         )
         if replayed is not None:
             return replayed
@@ -639,21 +1033,20 @@ class WaymarkEngine:
             )
 
         post_tree_hash = self.merkle.snapshot()
-        payload = {
+        payload: dict[str, Any] = {
             "ok": True,
             "exit_code": 0,
             "path": rel_posix,
         }
-        return self._record_result(
+        return self._finalize_write_mutation(
             tool_name="fs_delete",
             args_json=args_json,
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
             post_tree_hash=post_tree_hash,
-            output_payload=payload,
-            exit_code=0,
-            effect_kind="direct_write",
-            is_deterministic=True,
+            payload=payload,
+            effective_spool_chars=effective_spool_chars,
+            config=cfg,
             started_at=t0,
         )
 
@@ -662,6 +1055,8 @@ class WaymarkEngine:
         command: str,
         timeout_sec: int = 30,
         deterministic: bool = False,
+        *,
+        expand: bool = False,
     ) -> dict[str, Any]:
         """Run *command* under capability policy, capturing pre/post workspace tree deltas."""
         clean_command = self.policy.check_exec(command)
@@ -678,6 +1073,9 @@ class WaymarkEngine:
             }
         )
         pre_tree_hash = self.merkle.snapshot()
+        effective_spool_chars, cfg = self._effective_spool_chars(
+            tool_name="shell_exec", command=clean_command
+        )
 
         if is_det:
             replayed = self._try_replay(
@@ -686,6 +1084,8 @@ class WaymarkEngine:
                 args_hash=args_hash,
                 pre_tree_hash=pre_tree_hash,
                 effect_kind="shell_delta",
+                expand=expand,
+                config=cfg,
             )
             if replayed is not None:
                 return replayed
@@ -709,23 +1109,166 @@ class WaymarkEngine:
                 timeout=timeout_val,
             )
             exit_code = int(proc.returncode)
-            stdout = proc.stdout
-            stderr = proc.stderr
+            raw_stdout = proc.stdout
+            raw_stderr = proc.stderr
         except subprocess.TimeoutExpired as exc:
             timed_out = True
             exit_code = 124
-            stdout = _decode_subprocess_output(exc.stdout)
-            stderr = _decode_subprocess_output(exc.stderr)
+            raw_stdout = _decode_subprocess_output(exc.stdout)
+            raw_stderr = _decode_subprocess_output(exc.stderr)
 
         post_tree_hash = self.merkle.snapshot()
-        payload = {
+
+        # 1. CAS Output Spooling & Error-Weighted Slicing
+        emitted_stdout = raw_stdout
+        emitted_stderr = raw_stderr
+        spooled = False
+        blob_hash: str | None = None
+        spooled_stream: str | None = None
+        out_raw_chars = len(raw_stdout) + len(raw_stderr)
+        out_emitted_chars = out_raw_chars
+
+        if not expand and out_raw_chars > effective_spool_chars:
+            if not raw_stderr:
+                s_res = spool_output(
+                    raw_stdout,
+                    self.merkle.cas,
+                    effective_spool_chars=effective_spool_chars,
+                    exit_code=exit_code,
+                    config=cfg,
+                )
+                if s_res.spooled:
+                    emitted_stdout = s_res.text
+                    blob_hash = s_res.blob_hash
+                    spooled = True
+                    spooled_stream = "stdout"
+                    out_emitted_chars = s_res.emitted_chars
+            elif not raw_stdout:
+                s_res = spool_output(
+                    raw_stderr,
+                    self.merkle.cas,
+                    effective_spool_chars=effective_spool_chars,
+                    exit_code=exit_code,
+                    config=cfg,
+                )
+                if s_res.spooled:
+                    emitted_stderr = s_res.text
+                    blob_hash = s_res.blob_hash
+                    spooled = True
+                    spooled_stream = "stderr"
+                    out_emitted_chars = s_res.emitted_chars
+            elif (
+                len(raw_stdout) > effective_spool_chars
+                and len(raw_stderr) <= min(1000, max(1, effective_spool_chars // 2))
+            ):
+                s_res = spool_output(
+                    raw_stdout,
+                    self.merkle.cas,
+                    effective_spool_chars=effective_spool_chars,
+                    exit_code=exit_code,
+                    config=cfg,
+                )
+                if s_res.spooled:
+                    emitted_stdout = s_res.text
+                    blob_hash = s_res.blob_hash
+                    spooled = True
+                    spooled_stream = "stdout"
+                    out_emitted_chars = s_res.emitted_chars + len(raw_stderr)
+            elif (
+                len(raw_stderr) > effective_spool_chars
+                and len(raw_stdout) <= min(1000, max(1, effective_spool_chars // 2))
+            ):
+                s_res = spool_output(
+                    raw_stderr,
+                    self.merkle.cas,
+                    effective_spool_chars=effective_spool_chars,
+                    exit_code=exit_code,
+                    config=cfg,
+                )
+                if s_res.spooled:
+                    emitted_stderr = s_res.text
+                    blob_hash = s_res.blob_hash
+                    spooled = True
+                    spooled_stream = "stderr"
+                    out_emitted_chars = len(raw_stdout) + s_res.emitted_chars
+            else:
+                combined = f"--- stdout ---\n{raw_stdout}\n--- stderr ---\n{raw_stderr}"
+                s_res = spool_output(
+                    combined,
+                    self.merkle.cas,
+                    effective_spool_chars=effective_spool_chars,
+                    exit_code=exit_code,
+                    config=cfg,
+                )
+                if s_res.spooled:
+                    emitted_stdout = s_res.text
+                    emitted_stderr = ""
+                    blob_hash = s_res.blob_hash
+                    spooled = True
+                    spooled_stream = "combined"
+                    out_raw_chars = s_res.raw_chars
+                    out_emitted_chars = s_res.emitted_chars
+
+        # 2. Loop Guard on consecutive identical normalized failures
+        active_branch = self.dag.get_active_branch()
+        loop_guard_msg: str | None = None
+        loop_guard_count = 0
+        if exit_code != 0:
+            prior_streak = self.dag.count_consecutive_failed_commands(
+                active_branch, normalize_command(clean_command), normalize_command
+            )
+            loop_guard_count = prior_streak + 1
+            if loop_guard_count >= 2:
+                loop_guard_msg = (
+                    f"[waymark:loop_guard] Identical command failed {loop_guard_count}x "
+                    f'consecutively on branch "{active_branch}"; consider waymark_checkout '
+                    f"to branch or roll back."
+                )
+                if emitted_stderr:
+                    sep = "" if emitted_stderr.endswith("\n") else "\n"
+                    emitted_stderr = f"{emitted_stderr}{sep}{loop_guard_msg}"
+                else:
+                    emitted_stderr = loop_guard_msg
+
+        # 3. Post-Mutation Workspace Delta
+        delta_text, delta_blob_hash, d_raw, d_emit = self._compute_workspace_delta(
+            pre_tree_hash=pre_tree_hash,
+            post_tree_hash=post_tree_hash,
+            effective_spool_chars=effective_spool_chars,
+            config=cfg,
+        )
+
+        payload: dict[str, Any] = {
             "ok": (exit_code == 0) and not timed_out,
             "exit_code": exit_code,
             "command": clean_command,
-            "stdout": stdout,
-            "stderr": stderr,
+            "stdout": emitted_stdout,
+            "stderr": emitted_stderr,
             "timed_out": timed_out,
         }
+        if spooled:
+            payload["spooled"] = True
+            payload["blob_hash"] = blob_hash
+            payload["spooled_stream"] = spooled_stream
+        if loop_guard_msg is not None:
+            payload["loop_guard"] = loop_guard_msg
+            payload["loop_guard_count"] = loop_guard_count
+        if delta_text is not None:
+            payload["workspace_delta"] = delta_text
+            if delta_blob_hash is not None:
+                payload["delta_blob_hash"] = delta_blob_hash
+
+        total_raw_chars = out_raw_chars + d_raw
+        total_emitted_chars = out_emitted_chars + d_emit
+        if spooled or delta_blob_hash is not None:
+            mech = "cas_spool"
+            payload["raw_chars"] = total_raw_chars
+            payload["emitted_chars"] = total_emitted_chars
+        elif delta_text is not None:
+            mech = "merkle_diff"
+        else:
+            mech = "passthrough"
+
         return self._record_result(
             tool_name="shell_exec",
             args_json=args_json,
@@ -737,7 +1280,100 @@ class WaymarkEngine:
             effect_kind="shell_delta",
             is_deterministic=is_det,
             started_at=t0,
+            ledger_mechanism=mech,
+            ledger_raw_chars=total_raw_chars,
+            ledger_emitted_chars=total_emitted_chars,
         )
+
+    def read_slice(
+        self,
+        blob_hash: str,
+        start_line: int = 1,
+        end_line: int = 100,
+    ) -> dict[str, Any]:
+        """Read a clamped 1-based inclusive line slice from CAS capped at `max_output_chars`."""
+        effective_limit, _ = self._effective_spool_chars(tool_name="waymark_read_slice")
+        res = read_cas_slice(
+            self.merkle.cas,
+            blob_hash,
+            start_line=int(start_line),
+            end_line=int(end_line),
+            max_output_chars=effective_limit,
+        )
+        content_len = len(str(res.get("content", "")))
+        self.dag.record_token_ledger(
+            branch=self.dag.get_active_branch(),
+            checkpoint_id=None,
+            tool_name="waymark_read_slice",
+            mechanism="passthrough",
+            raw_chars=content_len,
+            emitted_chars=content_len,
+        )
+        return res
+
+    def diff_since(
+        self,
+        checkpoint_id: str | int,
+        path_prefix: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute Merkle diff + unified hunks from *checkpoint_id* to current workspace."""
+        node_id = parse_checkpoint_id(checkpoint_id)
+        node = self.dag.get_node(node_id)
+        base_tree_hash = node["post_tree_hash"]
+        live_tree_hash = self.merkle.snapshot()
+        diff = self.merkle.diff_trees(
+            base_tree_hash,
+            live_tree_hash,
+            path_prefix=path_prefix,
+        )
+        effective_limit, cfg = self._effective_spool_chars(
+            tool_name="waymark_diff_since", path=path_prefix
+        )
+        raw_diff_text = format_tree_diff(diff, label="diff_since")
+        spool_res = spool_output(
+            raw_diff_text,
+            self.merkle.cas,
+            effective_spool_chars=effective_limit,
+            exit_code=0,
+            config=cfg,
+        )
+
+        mech = "cas_spool" if spool_res.spooled else "merkle_diff"
+        self.dag.record_token_ledger(
+            branch=self.dag.get_active_branch(),
+            checkpoint_id=str(node_id),
+            tool_name="waymark_diff_since",
+            mechanism=mech,
+            raw_chars=spool_res.raw_chars,
+            emitted_chars=spool_res.emitted_chars,
+        )
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "checkpoint_id": str(node_id),
+            "path_prefix": path_prefix,
+            "tree_a": diff["tree_a"],
+            "tree_b": diff["tree_b"],
+            "added": diff["added"],
+            "removed": diff["removed"],
+            "modified": diff["modified"],
+            "binary": diff["binary"],
+            "diff_text": spool_res.text,
+            "spooled": spool_res.spooled,
+        }
+        if spool_res.spooled:
+            payload["blob_hash"] = spool_res.blob_hash
+            payload["raw_chars"] = spool_res.raw_chars
+            payload["emitted_chars"] = spool_res.emitted_chars
+            payload["diffs"] = {}
+        else:
+            payload["diffs"] = diff["diffs"]
+        return payload
+
+    def stats(self, branch: str | None = None) -> dict[str, Any]:
+        """Return aggregated token-saving telemetry from `token_ledger`."""
+        data = self.dag.get_token_stats(branch=branch)
+        return {"ok": True, **data}
 
     def replay_lineage(
         self,
@@ -745,6 +1381,7 @@ class WaymarkEngine:
         *,
         from_node_id: int | None = None,
         branch_name: str | None = None,
+        expand: bool = False,
     ) -> dict[str, Any]:
         """Replay recorded tool calls from *from_node_id* (or root) up to *target_node_id*."""
         lineage = self.dag.get_lineage(target_node_id)
@@ -793,18 +1430,22 @@ class WaymarkEngine:
                     args["path"],
                     start_line=args.get("start_line"),
                     end_line=args.get("end_line"),
+                    expand=expand,
                 )
             elif tool == "fs_write":
-                res = self.fs_write(args["path"], args["content"])
+                res = self.fs_write(args["path"], args["content"], expand=expand)
             elif tool == "fs_patch":
-                res = self.fs_patch(args["path"], args["search"], args["replace"])
+                res = self.fs_patch(
+                    args["path"], args["search"], args["replace"], expand=expand
+                )
             elif tool == "fs_delete":
-                res = self.fs_delete(args["path"])
+                res = self.fs_delete(args["path"], expand=expand)
             elif tool == "shell_exec":
                 res = self.shell_exec(
                     args["command"],
                     timeout_sec=args.get("timeout_sec", 30),
                     deterministic=args.get("deterministic", False),
+                    expand=expand,
                 )
             elif tool == "checkpoint":
                 res = self.checkpoint(label=args.get("label", "checkpoint"))

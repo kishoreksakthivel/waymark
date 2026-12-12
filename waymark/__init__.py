@@ -8,6 +8,7 @@ from waymark.cas import (
     ObjectNotFoundError,
     WaymarkStorageError,
 )
+from waymark.config import WaymarkConfig
 from waymark.dag import ExecutionDAG, NodeNotFoundError
 from waymark.engine import WaymarkEngine, canonicalize_args
 from waymark.merkle import (
@@ -16,9 +17,10 @@ from waymark.merkle import (
     TreeNotFoundError,
     WorkspaceMerkle,
 )
-from waymark.policy import CapabilityPolicy, PolicyViolationError
+from waymark.policy import CapabilityPolicy, PolicyRule, PolicyViolationError
+from waymark.slicer import SpoolResult, read_cas_slice, spool_output
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
@@ -29,11 +31,16 @@ __all__ = [
     "IgnoreMatcher",
     "NodeNotFoundError",
     "ObjectNotFoundError",
+    "PolicyRule",
     "PolicyViolationError",
     "SnapshotStats",
+    "SpoolResult",
     "TreeNotFoundError",
+    "WaymarkConfig",
     "WaymarkEngine",
     "WaymarkStorageError",
     "WorkspaceMerkle",
     "canonicalize_args",
+    "read_cas_slice",
+    "spool_output",
 ]

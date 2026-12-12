@@ -6,11 +6,13 @@ import argparse
 import io
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from waymark import __version__
+from waymark.cas import WaymarkStorageError
 from waymark.cli import format_dag_log
 from waymark.dag import NodeNotFoundError
 from waymark.engine import WaymarkEngine
@@ -43,6 +45,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "minimum": 1,
                     "description": "Optional 1-based end line (inclusive).",
                 },
+                "expand": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass CAS spooling and replay reference deduplication to return full output.",
+                },
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -64,6 +71,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "content": {
                     "type": "string",
                     "description": "Full UTF-8 file content to write.",
+                },
+                "expand": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass replay reference deduplication and diff spooling.",
                 },
             },
             "required": ["path", "content"],
@@ -91,6 +103,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Replacement text.",
                 },
+                "expand": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass replay reference deduplication and diff spooling.",
+                },
             },
             "required": ["path", "search", "replace"],
             "additionalProperties": False,
@@ -105,6 +122,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "path": {
                     "type": "string",
                     "description": "Relative path inside the workspace.",
+                },
+                "expand": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass replay reference deduplication and diff spooling.",
                 },
             },
             "required": ["path"],
@@ -134,6 +156,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "Enable 0ms replay lookup when pre-tree and command match.",
+                },
+                "expand": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass CAS output spooling and replay reference deduplication.",
                 },
             },
             "required": ["command"],
@@ -219,7 +246,129 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "waymark_read_slice",
+        "description": (
+            "Read a 1-based inclusive line range from a spooled CAS blob "
+            "(clamped to valid bounds and capped at max_output_chars)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "blob_hash": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{64}$",
+                    "description": "64-character SHA-256 hex digest of the CAS blob.",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 1,
+                    "description": "1-based start line (inclusive, default: 1).",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 100,
+                    "description": "1-based end line (inclusive, default: 100).",
+                },
+            },
+            "required": ["blob_hash"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "waymark_diff_since",
+        "description": (
+            "Compute Merkle tree diff and unified hunks between checkpoint_id "
+            "and current workspace state (spooled via CAS if large)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "checkpoint_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Historical DAG node / checkpoint ID.",
+                },
+                "path_prefix": {
+                    "type": "string",
+                    "description": "Optional relative POSIX path prefix filter.",
+                },
+            },
+            "required": ["checkpoint_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "waymark_stats",
+        "description": (
+            "Return JSON telemetry summary from token_ledger (total calls, mechanism "
+            "breakdown, replay hit rate, raw vs. emitted chars, and est_tokens_saved)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "branch": {
+                    "type": "string",
+                    "description": "Optional branch name filter (defaults to all branches).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
+
+_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    tool["name"]: tool["inputSchema"] for tool in TOOL_DEFINITIONS
+}
+
+
+def _validate_tool_arguments(
+    tool_name: str, schema: dict[str, Any], args: dict[str, Any]
+) -> None:
+    """Validate *args* strictly against a tool's JSON Schema `inputSchema`."""
+    properties: dict[str, dict[str, Any]] = schema.get("properties", {})
+    required: list[str] = schema.get("required", [])
+
+    if schema.get("additionalProperties") is False:
+        unknown = [k for k in args if k not in properties]
+        if unknown:
+            raise ValueError(
+                f"Unknown argument(s) for {tool_name}: {', '.join(sorted(unknown))}"
+            )
+
+    for req_key in required:
+        if req_key not in args or args[req_key] is None:
+            raise KeyError(req_key)
+
+    for key, val in args.items():
+        prop = properties.get(key)
+        if prop is None:
+            continue
+        if val is None:
+            continue
+        expected_type = prop.get("type")
+        if expected_type == "string":
+            if not isinstance(val, str):
+                raise TypeError(f"Argument '{key}' must be a string")
+            min_len = prop.get("minLength")
+            if min_len is not None and len(val) < int(min_len):
+                raise ValueError(f"Argument '{key}' must have length >= {min_len}")
+            pattern = prop.get("pattern")
+            if pattern is not None and not re.match(pattern, val):
+                raise ValueError(
+                    f"Argument '{key}' does not match required pattern {pattern}"
+                )
+        elif expected_type == "integer":
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise TypeError(f"Argument '{key}' must be an integer")
+            minimum = prop.get("minimum")
+            if minimum is not None and val < int(minimum):
+                raise ValueError(f"Argument '{key}' must be >= {minimum}")
+        elif expected_type == "boolean":
+            if not isinstance(val, bool):
+                raise TypeError(f"Argument '{key}' must be a boolean")
 
 
 def _set_binary_stdio_windows() -> None:
@@ -382,38 +531,59 @@ class WaymarkMCPServer:
         }
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        schema = _TOOL_SCHEMAS.get(name)
+        if schema is None:
+            raise KeyError(f"Unknown tool: {name}")
+        _validate_tool_arguments(name, schema, args)
+
         if name == "waymark_read":
             res = self.engine.fs_read(
                 args["path"],
                 start_line=args.get("start_line"),
                 end_line=args.get("end_line"),
+                expand=bool(args.get("expand", False)),
             )
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
         if name == "waymark_write":
-            res = self.engine.fs_write(args["path"], args["content"])
+            res = self.engine.fs_write(
+                args["path"],
+                args["content"],
+                expand=bool(args.get("expand", False)),
+            )
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
         if name == "waymark_patch":
             res = self.engine.fs_patch(
-                args["path"], args["search"], args["replace"]
+                args["path"],
+                args["search"],
+                args["replace"],
+                expand=bool(args.get("expand", False)),
             )
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
         if name == "waymark_delete":
-            res = self.engine.fs_delete(args["path"])
+            res = self.engine.fs_delete(
+                args["path"],
+                expand=bool(args.get("expand", False)),
+            )
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
         if name == "waymark_exec":
+            timeout_val = args.get("timeout_sec")
             res = self.engine.shell_exec(
                 args["command"],
-                timeout_sec=int(args.get("timeout_sec", 30)),
+                timeout_sec=30 if timeout_val is None else int(timeout_val),
                 deterministic=bool(args.get("deterministic", False)),
+                expand=bool(args.get("expand", False)),
             )
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
         if name == "waymark_checkpoint":
-            res = self.engine.checkpoint(label=str(args.get("label", "checkpoint")))
+            label_val = args.get("label")
+            res = self.engine.checkpoint(
+                label="checkpoint" if label_val is None else str(label_val)
+            )
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
         if name == "waymark_checkout":
@@ -461,6 +631,27 @@ class WaymarkMCPServer:
                 ),
             }
             return self._tool_result(payload, is_error=False)
+
+        if name == "waymark_read_slice":
+            start_line = args.get("start_line")
+            end_line = args.get("end_line")
+            res = self.engine.read_slice(
+                args["blob_hash"],
+                start_line=1 if start_line is None else int(start_line),
+                end_line=100 if end_line is None else int(end_line),
+            )
+            return self._tool_result(res, is_error=not bool(res.get("ok", True)))
+
+        if name == "waymark_diff_since":
+            res = self.engine.diff_since(
+                args["checkpoint_id"],
+                path_prefix=args.get("path_prefix"),
+            )
+            return self._tool_result(res, is_error=not bool(res.get("ok", True)))
+
+        if name == "waymark_stats":
+            res = self.engine.stats(branch=args.get("branch"))
+            return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
         raise KeyError(f"Unknown tool: {name}")
 
@@ -539,7 +730,13 @@ class WaymarkMCPServer:
                     req_id,
                     self._tool_result(exc.to_dict(), is_error=True),
                 )
-            except (NodeNotFoundError, TreeNotFoundError, ValueError, TypeError) as exc:
+            except (
+                WaymarkStorageError,
+                NodeNotFoundError,
+                TreeNotFoundError,
+                ValueError,
+                TypeError,
+            ) as exc:
                 return self._jsonrpc_result(
                     req_id,
                     self._tool_result(

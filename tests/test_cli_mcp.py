@@ -256,7 +256,7 @@ class TestWaymarkMCPServer(unittest.TestCase):
             self.assertEqual(ping_resp["id"], 2)
             self.assertEqual(ping_resp["result"], {})
 
-            # 3. tools/list exposes all 9 tools
+            # 3. tools/list exposes all 12 tools (9 v1.0 + 3 v1.1)
             send({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
             list_resp = recv()
             tool_names = [t["name"] for t in list_resp["result"]["tools"]]
@@ -272,6 +272,9 @@ class TestWaymarkMCPServer(unittest.TestCase):
                     "waymark_checkout",
                     "waymark_diff",
                     "waymark_log",
+                    "waymark_read_slice",
+                    "waymark_diff_since",
+                    "waymark_stats",
                 ],
             )
 

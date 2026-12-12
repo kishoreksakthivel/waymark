@@ -1,6 +1,6 @@
-# `waymark` v1.0 Internals & Architecture Reference
+# `waymark` v1.1 Internals & Architecture Reference
 
-This document details the storage layout, SQLite schemas, cryptographic hashing, fast-path algorithms, security firewall, and wire protocol implemented in `waymark` v1.0. Every table name, column, flag, exception class, and algorithm corresponds directly to the modules under `waymark/`.
+This document details the storage layout, SQLite schemas, cryptographic hashing, fast-path algorithms, token-saving slicing/telemetry layer, security firewall, and wire protocol implemented in `waymark` v1.1. Every table name, column, flag, exception class, and algorithm corresponds directly to the modules under `waymark/`.
 
 ---
 
@@ -8,11 +8,13 @@ This document details the storage layout, SQLite schemas, cryptographic hashing,
 
 `waymark` uses a **two-tier local storage model** anchored under `<workspace_root>/.waymark/`:
 
-1. **Tier 1 — Content-Addressable Blob Store (`.waymark/objects/`):** Managed by `ContentAddressableStore` (`waymark/cas.py`). Stores immutable, `zlib`-compressed file payloads sharded by SHA-256 prefix (`<sha256[:2]>/<sha256[2:]>`).
-2. **Tier 2 — SQLite WAL State Database (`.waymark/waymark.db`):** Managed jointly by `WorkspaceMerkle` (`waymark/merkle.py`) and `ExecutionDAG` (`waymark/dag.py`). Stores the `stat_cache` index, canonical Merkle `trees`, `meta` pointers (`head_node_id`, `active_branch`), and the branching `nodes` DAG.
+1. **Tier 1 — Content-Addressable Blob Store (`.waymark/objects/`):** Managed by `ContentAddressableStore` (`waymark/cas.py`). Stores immutable, `zlib`-compressed file payloads and spooled large tool outputs sharded by SHA-256 prefix (`<sha256[:2]>/<sha256[2:]>`).
+2. **Tier 2 — SQLite WAL State Database (`.waymark/waymark.db`):** Managed jointly by `WorkspaceMerkle` (`waymark/merkle.py`) and `ExecutionDAG` (`waymark/dag.py`). Stores the `stat_cache` index, canonical Merkle `trees`, `meta` pointers (`head_node_id`, `active_branch`), the branching `nodes` DAG, and the `token_ledger` telemetry table.
 
-Supporting configuration files:
-- `.waymark/policy.json` — Loaded by `CapabilityPolicy` (`waymark/policy.py`).
+Supporting configuration & slicing modules:
+- `.waymark/policy.json` — Loaded by `CapabilityPolicy` (`waymark/policy.py`), supporting per-rule/per-tool `max_output_chars` overrides via `PolicyRule`.
+- `.waymark/config.json` — Loaded lazily by `WaymarkConfig` (`waymark/config.py`) with safe defaults when missing.
+- `waymark/slicer.py` — Implements error-weighted line slicing (`select_line_indices`), `spool_output`, `read_cas_slice`, and `format_replay_hit_pointer`.
 - `.waymarkignore` — Loaded by `IgnoreMatcher` (`waymark/merkle.py`).
 
 ### End-to-End Lifecycle of a Single Tool Invocation
@@ -145,17 +147,17 @@ Because `fs_write` and `fs_patch` write raw UTF-8 bytes without `\r\n` newline c
    - **Step 3 (Selective Atomic Write):** For each target file present in `disk_entry_map`, checks `disk_entry.stat(follow_symlinks=False)` against `stat_cache` (or falls back to SHA-256 of disk bytes). Files already matching `target_sha` are skipped without overwriting. Differing or missing files are read/verified via `cas.get_bytes(target_sha)` and written via `atomic_write_bytes`.
    - **Step 4 (`stat_cache` Sync):** Deletes stale `stat_cache` keys and batch-upserts updated `(mtime_ns, size_bytes, target_sha)` tuples in a single SQLite transaction.
 
-### Unified Diffing (`diff_trees`)
+### Unified Diffing & Formatting (`diff_trees`, `format_tree_diff`)
 
-`diff_trees(tree_a, tree_b)` computes sorted `added`, `removed`, and `modified` lists. For each changed path, `_decode_utf8_lines()` retrieves the CAS blob, rejects binary files (presence of `\x00` or `UnicodeDecodeError`), and generates unified diff text via `difflib.unified_diff(..., lineterm="")`, placing non-UTF-8 paths into `binary`.
+`diff_trees(tree_a, tree_b, *, path_prefix=None)` computes sorted `added`, `removed`, and `modified` lists (optionally filtered to `path_prefix` via `_matches_path_prefix`). For each changed path, `_decode_utf8_lines()` retrieves the CAS blob, rejects binary files (presence of `\x00` or `UnicodeDecodeError`), and generates unified diff text via `difflib.unified_diff(..., lineterm="")`, placing non-UTF-8 paths into `binary`. `format_tree_diff()` formats the summary header and hunks for post-mutation deltas (`workspace_delta`) and `waymark_diff_since`.
 
 ---
 
 ## 4. Execution DAG, Branching & 0 ms Replay (`waymark/dag.py` & `waymark/engine.py`)
 
-### Exact SQLite Schema (`meta` & `nodes`)
+### Exact SQLite Schema (`meta`, `nodes`, & `token_ledger`)
 
-`ExecutionDAG._init_schema()` initializes `meta`, `nodes`, and two B-tree indexes inside `.waymark/waymark.db`:
+`ExecutionDAG._init_schema()` initializes `meta`, `nodes`, `token_ledger`, and B-tree indexes inside `.waymark/waymark.db` idempotently (enabling zero-downtime v1.0 -> v1.1 upgrades):
 
 ```sql
 CREATE TABLE IF NOT EXISTS meta (
@@ -188,9 +190,25 @@ ON nodes(pre_tree_hash, tool_name, args_hash, is_deterministic);
 
 CREATE INDEX IF NOT EXISTS idx_nodes_parent
 ON nodes(parent_id);
+
+CREATE TABLE IF NOT EXISTS token_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    checkpoint_id TEXT,
+    tool_name TEXT NOT NULL,
+    mechanism TEXT NOT NULL,
+    raw_chars INTEGER NOT NULL,
+    emitted_chars INTEGER NOT NULL,
+    est_tokens_saved INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_ledger_branch
+ON token_ledger(branch);
 ```
 
 Allowed `effect_kind` values (`VALID_EFFECT_KINDS`): `"read"`, `"direct_write"`, `"shell_delta"`, `"checkpoint"`, `"init"`.
+Allowed `token_ledger.mechanism` values (`VALID_LEDGER_MECHANISMS`): `"cas_spool"`, `"replay_ref"`, `"merkle_diff"`, `"passthrough"`, with `est_tokens_saved = max(0, (raw_chars - emitted_chars) // 4)`.
 
 ### Canonical Argument Hashing (`canonicalize_args`)
 
@@ -239,10 +257,24 @@ Design invariants:
 
 ### Mark-and-Sweep Garbage Collection (`ExecutionDAG.gc`)
 
-1. **Mark Live Trees:** Scans `SELECT pre_tree_hash, post_tree_hash FROM nodes;` to build `referenced_trees`.
-2. **Mark Live Blobs & Identify Dead Trees:** Iterates `SELECT tree_hash, entries_json FROM trees;`. For every live tree, parses `entries_json` and adds every `blob_sha256` to `referenced_blobs`. All other `tree_hash` rows go into `unreachable_trees`.
+1. **Mark Live Trees & Spooled Output Blobs:** Scans `SELECT pre_tree_hash, post_tree_hash, output_json FROM nodes;` to build `referenced_trees` and preserve any spooled `blob_hash` / `delta_blob_hash` digests referenced by live nodes.
+2. **Mark Live Tree Blobs & Identify Dead Trees:** Iterates `SELECT tree_hash, entries_json FROM trees;`. For every live tree, parses `entries_json` and adds every `blob_sha256` to `referenced_blobs`. All other `tree_hash` rows go into `unreachable_trees`.
 3. **Sweep Unreachable Objects:** Computes `unreachable_blobs = sorted(set(cas.list_objects()) - referenced_blobs)` and sums `cas.object_disk_size(sha)` for accurate `reclaimed_bytes` telemetry.
 4. **Commit & Unlink:** Inside one SQLite transaction, deletes `unreachable_trees` from `trees` and removes `stat_cache` rows referencing `unreachable_blobs` (so foreign-key integrity on `nodes` is preserved). Then calls `cas.delete(sha)` for each unreachable blob.
+
+---
+
+## 4A. Token-Saving Layer: Slicing, Deltas, Replay Refs & Loop Guard (v1.1)
+
+- **Configuration Hierarchy (`waymark/config.py` + `waymark/policy.py`):**
+  1. `CapabilityPolicy.get_max_output_chars(tool_name, command, path)` checks per-command `exec_rules`, per-path `read_rules`/`write_rules`, `tool_rules`, and policy-level `max_output_chars`.
+  2. `.waymark/config.json` (`WaymarkConfig.from_workspace`, loaded lazily) supplies `output_spool_chars` (`4000`), `spool_head_lines` (`25`), `spool_tail_lines` (`35`), `error_window_radius` (`5`), `max_error_window_lines` (`15`), `max_line_chars` (`500`), and `replay_dedup_mode` (`"reference"`).
+- **Error-Weighted Slicing (`waymark/slicer.py`):**
+  - When output length exceeds `effective_spool_chars` (unless `expand=True`), `cas.put_text()` stores the raw payload and computes `blob_hash`.
+  - `select_line_indices()` picks `head` and `tail`; for `exit_code != 0`, scans with case-insensitive `ERROR|FATAL|Exception:|Traceback|FAILURES|Caused by:`, locates the **first** match `idx`, extracts `[idx - radius : idx + radius + 1]` clamped symmetrically to `max_error_window_lines`, sorts/deduplicates all indices, truncates rendered lines at `max_line_chars` (`... [truncated]`), emits `... [N lines omitted] ...` gap markers, and appends the `[waymark:cas_spool ...]` footer.
+- **Post-Mutation Workspace Deltas:** When `pre_tree_hash != post_tree_hash`, `WaymarkEngine` calls `merkle.diff_trees()` + `format_tree_diff()` and passes the delta through `spool_output()`, attaching `workspace_delta` (and `delta_blob_hash` if spooled).
+- **Active-Branch Replay Reference Deduplication:** In `_try_replay()`, `dag.has_branch_emitted_replay(active_branch, pre_tree_hash, tool_name, args_hash)` checks whether the cached result was already emitted on `active_branch`. When `True`, `replay_dedup_mode == "reference"`, and `not expand`, emits `[waymark:replay_hit checkpoint="<id>" status="unchanged" raw_chars=<n> saved_tokens=~<est> — pass expand=true if full output is needed]`. When `expand=True`, previously spooled payloads are rehydrated from CAS via `cas.get_text(blob_hash)`.
+- **Loop Guard:** `normalize_command()` collapses unquoted whitespace runs while preserving quoted literals. `dag.count_consecutive_failed_commands()` walks backwards along HEAD's `parent_id` chain on `active_branch`; on 2+ consecutive identical `exit_code != 0` runs, appends `[waymark:loop_guard] ...` to `stderr` (after spooling so the warning is never hidden).
 
 ---
 
@@ -293,12 +325,13 @@ On Windows, Python text-mode `sys.stdout` translates `\n` to `\r\n`, which break
 ### JSON-RPC 2.0 State Machine & Error Mapping
 
 - **Notifications:** Any message lacking `"id"` or having a `method` starting with `"notifications/"` (including `"notifications/initialized"`) returns `None` from `handle_request()` and produces **no** wire response, strictly obeying JSON-RPC 2.0.
-- **`initialize`:** Echoes `params.protocolVersion` if provided (default `DEFAULT_PROTOCOL_VERSION = "2024-11-05"`), advertises `capabilities: {"tools": {"listChanged": False}}`, and reports `serverInfo: {"name": "waymark", "version": "1.0.0"}`.
+- **`initialize`:** Echoes `params.protocolVersion` if provided (default `DEFAULT_PROTOCOL_VERSION = "2024-11-05"`), advertises `capabilities: {"tools": {"listChanged": False}}`, and reports `serverInfo: {"name": "waymark", "version": "1.1.0"}`.
 - **`ping`:** Returns `{}`.
-- **`tools/list`:** Returns `{"tools": TOOL_DEFINITIONS}` (all 9 tools with JSON Schema `inputSchema` and `additionalProperties: False`).
+- **`tools/list`:** Returns `{"tools": TOOL_DEFINITIONS}` (all 12 tools with strict JSON Schema `inputSchema` and `additionalProperties: False`).
 - **`tools/call`:**
+  - Validates tool arguments strictly against `_TOOL_SCHEMAS` via `_validate_tool_arguments()` (rejecting unknown keys, type mismatches, failed `minimum`/`minLength`/`pattern` constraints, and missing required arguments).
   - Protocol errors (`-32700` parse error, `-32600` invalid request / empty batch, `-32601` method not found, `-32602` invalid params or unknown tool) return JSON-RPC `"error"` objects.
-  - Tool-level exceptions (`PolicyViolationError`, `NodeNotFoundError`, `TreeNotFoundError`, `ValueError`, `TypeError`, missing argument `KeyError`) and `ok: False` outcomes return valid JSON-RPC results with `"isError": true` and structured details inside both `content[0].text` and `structuredContent`, keeping the MCP server session alive so the agent can inspect the error and recover or rewind.
+  - Tool-level exceptions (`PolicyViolationError`, `WaymarkStorageError` / `ObjectNotFoundError` / `CorruptObjectError`, `NodeNotFoundError`, `TreeNotFoundError`, `ValueError`, `TypeError`, missing argument `KeyError`) and `ok: False` outcomes return valid JSON-RPC results with `"isError": true` and structured details inside both `content[0].text` and `structuredContent`, keeping the MCP server session alive so the agent can inspect the error and recover or rewind.
 
 ---
 

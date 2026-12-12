@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import subprocess
@@ -308,6 +309,25 @@ def _cmd_branch(args: argparse.Namespace, workspace: Path) -> int:
     if not _require_initialized(workspace):
         return 1
     with WaymarkEngine(workspace) as engine:
+        if args.delete:
+            if not args.name:
+                print("Error: Branch name is required with -d/--delete.", file=sys.stderr)
+                return 1
+            if args.at is not None:
+                print("Error: --at cannot be used with -d/--delete.", file=sys.stderr)
+                return 1
+            target_branch = args.name.strip()
+            try:
+                deleted_count = engine.dag.delete_branch(target_branch)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            print(
+                f'Deleted branch "{target_branch}" ({deleted_count} checkpoints). '
+                "Run 'waymark gc' to reclaim unreferenced blobs."
+            )
+            return 0
+
         if not args.name:
             active = engine.dag.get_active_branch()
             branches = engine.dag.get_branches()
@@ -426,6 +446,33 @@ def _cmd_gc(_args: argparse.Namespace, workspace: Path) -> int:
     return 0
 
 
+def _cmd_stats(args: argparse.Namespace, workspace: Path) -> int:
+    if not _require_initialized(workspace):
+        return 1
+    with WaymarkEngine(workspace) as engine:
+        stats = engine.stats(branch=args.branch)
+        if args.json:
+            print(json.dumps(stats, indent=2, ensure_ascii=False))
+            return 0
+
+        scope = f"branch [{args.branch}]" if args.branch else "all branches"
+        mech = stats["by_mechanism"]
+        print(
+            f"Waymark Token Telemetry ({scope}):\n"
+            f"  total_calls:            {stats['total_calls']}\n"
+            f"  replay_hits:            {stats['replay_hits']} ({stats['replay_hit_rate'] * 100:.1f}%)\n"
+            f"  mechanisms:\n"
+            f"    cas_spool:            {mech.get('cas_spool', 0)}\n"
+            f"    replay_ref:           {mech.get('replay_ref', 0)}\n"
+            f"    merkle_diff:          {mech.get('merkle_diff', 0)}\n"
+            f"    passthrough:          {mech.get('passthrough', 0)}\n"
+            f"  total_raw_chars:        {stats['total_raw_chars']}\n"
+            f"  total_emitted_chars:    {stats['total_emitted_chars']}\n"
+            f"  total_est_tokens_saved: ~{stats['total_est_tokens_saved']}"
+        )
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace, workspace: Path) -> int:
     from waymark.mcp_server import WaymarkMCPServer
 
@@ -510,13 +557,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_branch = subparsers.add_parser(
         "branch",
-        help="List branches or switch/create a named branch at HEAD or --at.",
+        help="List, create/switch, or delete (-d) named branches.",
     )
     p_branch.add_argument(
         "name",
         nargs="?",
         default=None,
-        help="Branch name to create/switch to (omit to list branches).",
+        help="Branch name to create/switch to or delete (omit to list branches).",
+    )
+    p_branch.add_argument(
+        "-d",
+        "--delete",
+        action="store_true",
+        help="Delete the named branch's DAG nodes (cannot delete 'main' or active branch).",
     )
     p_branch.add_argument(
         "--at",
@@ -576,6 +629,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Prune unreachable trees and CAS blobs and report reclaimed space.",
     )
     p_gc.set_defaults(func=_cmd_gc)
+
+    p_stats = subparsers.add_parser(
+        "stats",
+        help="Show token-saving telemetry from token_ledger.",
+    )
+    p_stats.add_argument(
+        "--branch",
+        default=None,
+        help="Filter telemetry to a single branch name.",
+    )
+    p_stats.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit telemetry summary as JSON.",
+    )
+    p_stats.set_defaults(func=_cmd_stats)
 
     p_mcp = subparsers.add_parser(
         "mcp",

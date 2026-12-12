@@ -9,6 +9,7 @@ import stat
 import tempfile
 import zlib
 from pathlib import Path
+from typing import Any
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _FANOUT_DIR_RE = re.compile(r"^[0-9a-f]{2}$")
@@ -142,6 +143,61 @@ class ContentAddressableStore:
                 f"CAS object integrity mismatch for {digest}: got {actual}"
             )
         return data
+
+    def put_text(self, text: str, encoding: str = "utf-8") -> str:
+        """Encode *text* and store it in the CAS, returning its SHA-256 hex digest."""
+        return self.put_bytes(text.encode(encoding, errors="replace"))
+
+    def get_text(self, sha256: str, encoding: str = "utf-8") -> str:
+        """Read, decompress, verify, and decode a UTF-8 text blob from CAS."""
+        return self.get_bytes(sha256).decode(encoding, errors="replace")
+
+    def read_lines(
+        self,
+        sha256: str,
+        start_line: int = 1,
+        end_line: int = 100,
+        *,
+        encoding: str = "utf-8",
+    ) -> dict[str, Any]:
+        """Read a 1-based inclusive line range from a CAS text blob (clamped to bounds)."""
+        if end_line < start_line:
+            raise ValueError("end_line must be >= start_line")
+
+        text = self.get_text(sha256, encoding=encoding)
+        lines = text.splitlines()
+        total_lines = len(lines)
+        if total_lines == 0 or start_line > total_lines:
+            return {
+                "blob_hash": validate_sha256(sha256),
+                "content": "",
+                "total_lines": total_lines,
+                "start_line": 0,
+                "end_line": 0,
+                "lines": [],
+            }
+
+        clamped_start = max(1, start_line)
+        clamped_end = min(end_line, total_lines)
+        if clamped_end < clamped_start:
+            return {
+                "blob_hash": validate_sha256(sha256),
+                "content": "",
+                "total_lines": total_lines,
+                "start_line": 0,
+                "end_line": 0,
+                "lines": [],
+            }
+
+        selected = lines[clamped_start - 1 : clamped_end]
+        return {
+            "blob_hash": validate_sha256(sha256),
+            "content": "\n".join(selected),
+            "total_lines": total_lines,
+            "start_line": clamped_start,
+            "end_line": clamped_end,
+            "lines": selected,
+        }
 
     def exists(self, sha256: str) -> bool:
         """Return True if a blob for *sha256* exists on disk."""

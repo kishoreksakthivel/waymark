@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -221,6 +222,140 @@ def _extract_leading_token(segment: str) -> tuple[str, str]:
     return parts[0], parts[1]
 
 
+_TOOL_NAME_ALIASES: dict[str, tuple[str, ...]] = {
+    "fs_read": ("fs_read", "waymark_read"),
+    "waymark_read": ("waymark_read", "fs_read"),
+    "fs_write": ("fs_write", "waymark_write"),
+    "waymark_write": ("waymark_write", "fs_write"),
+    "fs_patch": ("fs_patch", "waymark_patch"),
+    "waymark_patch": ("waymark_patch", "fs_patch"),
+    "fs_delete": ("fs_delete", "waymark_delete"),
+    "waymark_delete": ("waymark_delete", "fs_delete"),
+    "shell_exec": ("shell_exec", "waymark_exec", "waymark_run"),
+    "waymark_exec": ("waymark_exec", "shell_exec", "waymark_run"),
+    "waymark_run": ("waymark_run", "waymark_exec", "shell_exec"),
+    "checkpoint": ("checkpoint", "waymark_checkpoint"),
+    "waymark_checkpoint": ("waymark_checkpoint", "checkpoint"),
+    "diff": ("diff", "waymark_diff"),
+    "waymark_diff": ("waymark_diff", "diff"),
+    "diff_since": ("diff_since", "waymark_diff_since"),
+    "waymark_diff_since": ("waymark_diff_since", "diff_since"),
+    "read_slice": ("read_slice", "waymark_read_slice"),
+    "waymark_read_slice": ("waymark_read_slice", "read_slice"),
+}
+
+
+@dataclass(frozen=True)
+class PolicyRule:
+    """Single capability policy rule with optional per-rule `max_output_chars` override."""
+
+    pattern: str
+    max_output_chars: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.pattern, str) or not self.pattern.strip():
+            raise ValueError(f"Policy rule pattern must be a non-empty string: {self.pattern!r}")
+        if self.max_output_chars is not None:
+            if isinstance(self.max_output_chars, bool) or not isinstance(
+                self.max_output_chars, int
+            ):
+                raise ValueError(
+                    f"max_output_chars must be an integer or None, got {self.max_output_chars!r}"
+                )
+            if self.max_output_chars < 1:
+                raise ValueError(
+                    f"max_output_chars must be >= 1, got {self.max_output_chars}"
+                )
+
+
+def _validate_max_output_chars(value: Any, *, context: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{context} max_output_chars must be an integer, got {value!r}")
+    if value < 1:
+        raise ValueError(f"{context} max_output_chars must be >= 1, got {value}")
+    return value
+
+
+def _parse_policy_rule(item: Any, *, list_name: str) -> PolicyRule:
+    if isinstance(item, PolicyRule):
+        return item
+    if isinstance(item, str):
+        return PolicyRule(pattern=item, max_output_chars=None)
+    if isinstance(item, dict):
+        pattern: str | None = None
+        for key in ("pattern", "command", "prefix", "glob", "path", "rule", "match"):
+            raw_val = item.get(key)
+            if isinstance(raw_val, str) and raw_val.strip():
+                pattern = raw_val
+                break
+        if pattern is None:
+            raise ValueError(
+                f"Policy rule dict in '{list_name}' must define 'pattern', 'command', or 'glob': {item!r}"
+            )
+        max_chars = _validate_max_output_chars(
+            item.get("max_output_chars"), context=f"{list_name}[{pattern!r}]"
+        )
+        return PolicyRule(pattern=pattern, max_output_chars=max_chars)
+    raise ValueError(
+        f"Invalid entry in '{list_name}': expected str or rule object, got {type(item).__name__}"
+    )
+
+
+def _parse_tool_rules(raw_rules: Any) -> dict[str, int | None]:
+    if raw_rules is None:
+        return {}
+    parsed: dict[str, int | None] = {}
+    if isinstance(raw_rules, dict):
+        for tool_key, spec in raw_rules.items():
+            name = str(tool_key).strip()
+            if not name:
+                continue
+            if isinstance(spec, dict):
+                parsed[name] = _validate_max_output_chars(
+                    spec.get("max_output_chars"), context=f"tool_rules[{name!r}]"
+                )
+            elif isinstance(spec, int) and not isinstance(spec, bool):
+                parsed[name] = _validate_max_output_chars(
+                    spec, context=f"tool_rules[{name!r}]"
+                )
+            elif spec is None:
+                parsed[name] = None
+            else:
+                raise ValueError(
+                    f"Invalid tool_rules spec for {name!r}: {spec!r}"
+                )
+        return parsed
+    if isinstance(raw_rules, list):
+        for entry in raw_rules:
+            if not isinstance(entry, dict):
+                raise ValueError(f"tool_rules list items must be objects, got {entry!r}")
+            name = str(entry.get("tool") or entry.get("name") or "").strip()
+            if not name:
+                raise ValueError(f"tool_rules entry missing 'tool' name: {entry!r}")
+            parsed[name] = _validate_max_output_chars(
+                entry.get("max_output_chars"), context=f"tool_rules[{name!r}]"
+            )
+        return parsed
+    raise ValueError(f"tool_rules must be an object or list, got {type(raw_rules).__name__}")
+
+
+def _serialize_rules(rules: Sequence[PolicyRule]) -> list[str | dict[str, Any]]:
+    serialized: list[str | dict[str, Any]] = []
+    for rule in rules:
+        if rule.max_output_chars is None:
+            serialized.append(rule.pattern)
+        else:
+            serialized.append(
+                {
+                    "pattern": rule.pattern,
+                    "max_output_chars": rule.max_output_chars,
+                }
+            )
+    return serialized
+
+
 class CapabilityPolicy:
     """Pre-execution path and command capability firewall loaded from `.waymark/policy.json`."""
 
@@ -235,7 +370,7 @@ class CapabilityPolicy:
         self._workspace_abs = Path(os.path.abspath(self.workspace_root))
         self.policy_path = self.workspace_root / ".waymark" / "policy.json"
 
-        raw = copy.deepcopy(DEFAULT_POLICY)
+        raw: dict[str, Any] = copy.deepcopy(DEFAULT_POLICY)
         if policy_data is not None:
             for key in (
                 "allow_read",
@@ -245,13 +380,38 @@ class CapabilityPolicy:
                 "deny_exec_patterns",
             ):
                 if key in policy_data:
-                    raw[key] = [str(item) for item in policy_data[key]]
+                    raw[key] = list(policy_data[key])
 
-        self.allow_read = list(raw["allow_read"])
-        self.allow_write = list(raw["allow_write"])
-        self.deny_globs = list(raw["deny_globs"])
-        self.allow_exec = list(raw["allow_exec"])
-        self.deny_exec_patterns = list(raw["deny_exec_patterns"])
+        self.read_rules = [
+            _parse_policy_rule(item, list_name="allow_read") for item in raw["allow_read"]
+        ]
+        self.write_rules = [
+            _parse_policy_rule(item, list_name="allow_write") for item in raw["allow_write"]
+        ]
+        self.exec_rules = [
+            _parse_policy_rule(item, list_name="allow_exec") for item in raw["allow_exec"]
+        ]
+
+        self.allow_read = [rule.pattern for rule in self.read_rules]
+        self.allow_write = [rule.pattern for rule in self.write_rules]
+        self.deny_globs = [str(item) for item in raw["deny_globs"]]
+        self.allow_exec = [rule.pattern for rule in self.exec_rules]
+        self.deny_exec_patterns = [str(item) for item in raw["deny_exec_patterns"]]
+
+        raw_tool_rules = None
+        raw_max_output_chars = None
+        if policy_data is not None:
+            raw_tool_rules = (
+                policy_data.get("tool_rules")
+                or policy_data.get("tools")
+                or policy_data.get("rules")
+            )
+            raw_max_output_chars = policy_data.get("max_output_chars")
+
+        self.tool_rules: dict[str, int | None] = _parse_tool_rules(raw_tool_rules)
+        self.max_output_chars: int | None = _validate_max_output_chars(
+            raw_max_output_chars, context="policy"
+        )
 
         self._allow_read_compiled = _compile_policy_globs(self.allow_read)
         self._allow_write_compiled = _compile_policy_globs(self.allow_write)
@@ -297,15 +457,23 @@ class CapabilityPolicy:
             raise ValueError(f"Policy file must be a JSON object: {policy_file}")
         return cls(root, data)
 
-    def to_dict(self) -> dict[str, list[str]]:
+    def to_dict(self) -> dict[str, Any]:
         """Return the active policy configuration as a plain dictionary."""
-        return {
-            "allow_read": list(self.allow_read),
-            "allow_write": list(self.allow_write),
+        data: dict[str, Any] = {
+            "allow_read": _serialize_rules(self.read_rules),
+            "allow_write": _serialize_rules(self.write_rules),
             "deny_globs": list(self.deny_globs),
-            "allow_exec": list(self.allow_exec),
+            "allow_exec": _serialize_rules(self.exec_rules),
             "deny_exec_patterns": list(self.deny_exec_patterns),
         }
+        if self.tool_rules:
+            data["tool_rules"] = {
+                name: {"max_output_chars": limit}
+                for name, limit in self.tool_rules.items()
+            }
+        if self.max_output_chars is not None:
+            data["max_output_chars"] = self.max_output_chars
+        return data
 
     def _resolve_confined_path(
         self, raw_path: str, action: str
@@ -423,10 +591,8 @@ class CapabilityPolicy:
             allow_rule_name="allow_write",
         )
 
-    def _segment_matches_allow_exec(self, segment: str) -> bool:
-        if "*" in self.allow_exec:
-            return True
-
+    def _matching_exec_rules(self, segment: str) -> list[PolicyRule]:
+        """Return all `exec_rules` matching a single parsed shell segment."""
         candidates = [segment]
         token, remainder = _extract_leading_token(segment)
         if token:
@@ -438,20 +604,92 @@ class CapabilityPolicy:
             except OSError:
                 pass
 
-        for cand in candidates:
-            for prefix in self.allow_exec:
-                clean_prefix = prefix.strip()
-                if not clean_prefix:
-                    continue
-                if " " not in clean_prefix:
-                    pattern = re.compile(
-                        rf"^{re.escape(clean_prefix)}(?:\.exe)?(?:\s|$)"
+        matched: list[PolicyRule] = []
+        for rule in self.exec_rules:
+            clean_prefix = rule.pattern.strip()
+            if not clean_prefix:
+                continue
+            if clean_prefix == "*":
+                matched.append(rule)
+                continue
+            if " " not in clean_prefix:
+                pattern = re.compile(
+                    rf"^{re.escape(clean_prefix)}(?:\.exe)?(?:\s|$)"
+                )
+            else:
+                pattern = re.compile(rf"^{re.escape(clean_prefix)}(?:\s|$)")
+            if any(pattern.match(cand) for cand in candidates):
+                matched.append(rule)
+        return matched
+
+    def _segment_matches_allow_exec(self, segment: str) -> bool:
+        return bool(self._matching_exec_rules(segment))
+
+    def get_max_output_chars(
+        self,
+        *,
+        tool_name: str | None = None,
+        command: str | None = None,
+        path: str | None = None,
+    ) -> int | None:
+        """Resolve the most specific policy `max_output_chars` override, or None."""
+        if command is not None and command.strip():
+            segments = _split_shell_segments(command.strip())
+            seg_limits: list[int] = []
+            for seg in segments:
+                matching = [
+                    r for r in self._matching_exec_rules(seg) if r.max_output_chars is not None
+                ]
+                if matching:
+                    best = max(
+                        matching,
+                        key=lambda r: (r.pattern.strip() != "*", len(r.pattern.strip())),
                     )
-                else:
-                    pattern = re.compile(rf"^{re.escape(clean_prefix)}(?:\s|$)")
-                if pattern.match(cand):
-                    return True
-        return False
+                    assert best.max_output_chars is not None
+                    seg_limits.append(best.max_output_chars)
+            if seg_limits:
+                return min(seg_limits)
+
+        if path is not None and path.strip():
+            try:
+                _, rel_posix, _ = self._resolve_confined_path(path, "read")
+            except PolicyViolationError:
+                rel_posix = path.replace("\\", "/").lstrip("/")
+            is_write_tool = tool_name in (
+                "fs_write",
+                "fs_patch",
+                "fs_delete",
+                "waymark_write",
+                "waymark_patch",
+                "waymark_delete",
+            )
+            rule_list = self.write_rules if is_write_tool else self.read_rules
+            compiled = _compile_policy_globs([r.pattern for r in rule_list])
+            matched_rules: list[PolicyRule] = []
+            for rule, (_, has_slash, regex) in zip(rule_list, compiled):
+                if rule.max_output_chars is None:
+                    continue
+                if _matches_compiled_globs(
+                    rel_posix, [(rule.pattern.strip().replace("\\", "/").lstrip("/"), has_slash, regex)], match_ancestors=False
+                ) is not None:
+                    matched_rules.append(rule)
+            if matched_rules:
+                best_path_rule = max(
+                    matched_rules,
+                    key=lambda r: (
+                        r.pattern.strip() not in ("*", "**", "**/*"),
+                        len(r.pattern.strip()),
+                    ),
+                )
+                return best_path_rule.max_output_chars
+
+        if tool_name is not None:
+            candidates = _TOOL_NAME_ALIASES.get(tool_name, (tool_name,))
+            for candidate in candidates:
+                if candidate in self.tool_rules and self.tool_rules[candidate] is not None:
+                    return self.tool_rules[candidate]
+
+        return self.max_output_chars
 
     def check_exec(self, command: str) -> str:
         """Verify *command* passes `deny_exec_patterns` and `allow_exec` prefixes."""

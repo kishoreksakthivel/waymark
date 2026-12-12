@@ -1,6 +1,6 @@
-# `waymark` v1.0 User Guide
+# `waymark` v1.1 User Guide
 
-`waymark` is a local-first, zero-dependency Python (`>= 3.10`) execution sandbox, time-travel debugger, and MCP server for AI coding agents and developers. It intercepts file operations and shell commands, validates them against a workspace capability firewall, records every transition as a content-addressed Merkle snapshot in a SQLite execution DAG, and caches deterministic steps for 0 ms replay.
+`waymark` is a local-first, zero-dependency Python (`>= 3.10`) execution sandbox, time-travel debugger, token-saving layer, and MCP server for AI coding agents and developers. It intercepts file operations and shell commands, validates them against a workspace capability firewall, records every transition as a content-addressed Merkle snapshot in a SQLite execution DAG, caches deterministic steps for 0 ms replay, and keeps agent context lean via CAS output spooling, error-weighted slicing, Merkle post-mutation deltas, and replay reference deduplication.
 
 ---
 
@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`git` / `git stash`** | Source control for human-authored commits | Manual commits or coarse stashes | Touches `.git` refs, index, or stash stack | None | None |
 | **Docker / VM Sandbox** | OS-level process & network isolation | Heavy container/image layers | Slow container rebuild or volume reset | Kernel/network isolation | None |
-| **`waymark` v1.0** | Execution DAG & capability firewall for agent loops | Every tool call (`read`, `write`, `patch`, `delete`, `exec`, `checkpoint`) | O(changed files) atomic restore without touching `.git` | Pre-execution path & command firewall (`.waymark/policy.json`) | 0 ms replay on matching `(pre_tree_hash, tool_name, args_hash)` |
+| **`waymark` v1.1** | Execution DAG, capability firewall & token-saving layer for agent loops | Every tool call (`read`, `write`, `patch`, `delete`, `exec`, `checkpoint`) | O(changed files) atomic restore without touching `.git` | Pre-execution path & command firewall (`.waymark/policy.json`) | 0 ms replay + CAS output spooling, replay reference pointers, & `token_ledger` telemetry |
 
 **What `waymark` IS:**
 - An **execution flight recorder** stored completely inside `.waymark/` alongside your project.
@@ -53,7 +53,7 @@ python -m waymark --version
 Expected output:
 
 ```text
-waymark 1.0.0
+waymark 1.1.0
 ```
 
 ### Option B: Offline Editable Install (`waymark` Console Command)
@@ -244,13 +244,13 @@ GC complete:
 All commands accept two global options placed **before** the subcommand:
 
 - `-C <path>`, `--workspace <path>`: Target workspace root (defaults to `.`).
-- `--version`: Print `waymark 1.0.0` and exit.
+- `--version`: Print `waymark 1.1.0` and exit.
 
 ```bash
 waymark -C /path/to/repo status
 ```
 
-> **Note:** Read/history commands (`status`, `log`, `checkout`, `diff`, `branch`, `replay`, `gc`) require `.waymark/waymark.db` to already exist and exit with code `1` if the workspace has not been initialized.
+> **Note:** Read/history commands (`status`, `log`, `checkout`, `diff`, `branch`, `replay`, `gc`, `stats`) require `.waymark/waymark.db` to already exist and exit with code `1` if the workspace has not been initialized.
 
 ### `waymark init`
 
@@ -293,14 +293,18 @@ Compares the `post_tree_hash` of two nodes, printing added, removed, modified, a
 
 ### `waymark branch`
 
-Lists existing branches with their latest tip node IDs, or switches/creates a named branch at `--at` (or current `HEAD`).
+Lists existing branches with their latest tip node IDs, switches/creates a named branch at `--at` (or current `HEAD`), or deletes an abandoned branch (`-d`/`--delete`).
 
-- **Syntax:** `waymark branch [name] [--at NODE_ID]`
+- **Syntax:** `waymark branch [name] [--at NODE_ID] [-d | --delete]`
+- **Flags:**
+  - `--at NODE_ID`: Node ID to branch from (defaults to current `HEAD`).
+  - `-d`, `--delete`: Delete all DAG nodes belonging to `<name>` (while preserving `token_ledger` telemetry). Deleting `main` or the currently active branch is rejected. Run `waymark gc` afterward to reclaim unreferenced CAS blobs.
 - **Examples:**
   ```bash
   waymark branch                    # Lists all branches, marking active branch with *
   waymark branch alt-fix            # Branches at current HEAD
   waymark branch alt-fix --at 4     # Checks out node #4 onto branch alt-fix
+  waymark branch -d alt-fix         # Deletes alt-fix checkpoints before running 'waymark gc'
   ```
 
 ### `waymark exec`
@@ -327,9 +331,18 @@ Replays recorded tool invocations along the ancestor lineage from `--from` (or t
 
 ### `waymark gc`
 
-Runs mark-and-sweep garbage collection across `nodes`, `trees`, `stat_cache`, and `.waymark/objects/`, removing unreachable tree snapshots and unreferenced CAS blobs and printing reclaimed bytes.
+Runs mark-and-sweep garbage collection across `nodes`, `trees`, `stat_cache`, and `.waymark/objects/`, removing unreachable tree snapshots and unreferenced CAS blobs (while preserving CAS blobs referenced by live spooled node outputs) and printing reclaimed bytes.
 
 - **Syntax:** `waymark gc`
+
+### `waymark stats`
+
+Displays token-saving telemetry recorded in SQLite (`token_ledger`), including total intercepted calls, breakdown by mechanism (`cas_spool`, `replay_ref`, `merkle_diff`, `passthrough`), replay hit rate, total raw vs. emitted characters, and estimated tokens saved (`(raw_chars - emitted_chars) // 4`).
+
+- **Syntax:** `waymark stats [--branch NAME] [--json]`
+- **Flags:**
+  - `--branch NAME`: Filter telemetry to a specific branch name.
+  - `--json`: Emit structured JSON telemetry instead of human-readable text.
 
 ### `waymark mcp`
 
@@ -426,27 +439,90 @@ Add these instructions to your repository's agent rules so the model uses `wayma
 - If an edit or refactor breaks tests, inspect `waymark_log` / `waymark_diff` and rewind via `waymark_checkout` with a descriptive `branch_name` rather than manually reverting files.
 ```
 
-### MCP Tool Reference (All 9 Tools)
+### MCP Tool Reference (All 12 Tools)
 
-Every `tools/call` response returns `content: [{"type": "text", "text": "..."}]`, `structuredContent` (the structured dictionary below), and `isError` (`true` on policy violation, missing node/tree, invalid args, or `ok: false`).
+Every `tools/call` response returns `content: [{"type": "text", "text": "..."}]`, `structuredContent` (the structured dictionary below), and `isError` (`true` on policy violation, missing node/tree/CAS object, invalid args, or `ok: false`).
 
 | Tool Name | Arguments (`*` = required) | Triggers 0ms Replay? | `structuredContent` Fields |
 | :--- | :--- | :--- | :--- |
-| `waymark_read` | `path*` (str), `start_line` (int >= 1), `end_line` (int >= 1) | **Yes** | `ok`, `exit_code`, `path`, `content`, `total_lines`, `start_line`, `end_line`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
-| `waymark_write` | `path*` (str), `content*` (str) | **Yes** | `ok`, `exit_code`, `path`, `bytes_written`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
-| `waymark_patch` | `path*` (str), `search*` (str), `replace*` (str) | **Yes** | `ok`, `exit_code`, `path`, `replacements`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
-| `waymark_delete` | `path*` (str) | **Yes** | `ok`, `exit_code`, `path`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
-| `waymark_exec` | `command*` (str), `timeout_sec` (int >= 1, default `30`), `deterministic` (bool, default `false`) | **Only if `deterministic=true`** | `ok`, `exit_code`, `command`, `stdout`, `stderr`, `timed_out`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
+| `waymark_read` | `path*` (str), `start_line` (int >= 1), `end_line` (int >= 1), `expand` (bool, default `false`) | **Yes** | `ok`, `exit_code`, `path`, `content`, `total_lines`, `start_line`, `end_line`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `spooled`/`blob_hash`/`replay_ref` |
+| `waymark_write` | `path*` (str), `content*` (str), `expand` (bool, default `false`) | **Yes** | `ok`, `exit_code`, `path`, `bytes_written`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `workspace_delta`/`replay_ref` |
+| `waymark_patch` | `path*` (str), `search*` (str), `replace*` (str), `expand` (bool, default `false`) | **Yes** | `ok`, `exit_code`, `path`, `replacements`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `workspace_delta`/`replay_ref` |
+| `waymark_delete` | `path*` (str), `expand` (bool, default `false`) | **Yes** | `ok`, `exit_code`, `path`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `workspace_delta`/`replay_ref` |
+| `waymark_exec` | `command*` (str), `timeout_sec` (int >= 1, default `30`), `deterministic` (bool, default `false`), `expand` (bool, default `false`) | **Only if `deterministic=true`** | `ok`, `exit_code`, `command`, `stdout`, `stderr`, `timed_out`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `spooled`/`blob_hash`/`workspace_delta`/`loop_guard`/`replay_ref` |
 | `waymark_checkpoint` | `label` (str, default `"checkpoint"`) | No | `ok`, `label`, `total_files`, `warnings`, `exit_code`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
 | `waymark_checkout` | `node_id*` (int >= 1), `branch_name` (str) | No (restores tree) | `ok`, `node_id`, `branch_name`, `tree_hash`, `restore` (`{tree_hash, written, deleted, unchanged}`) |
 | `waymark_diff` | `node_a*` (int >= 1), `node_b*` (int >= 1) | No (read-only) | `ok`, `node_a`, `node_b`, `tree_a`, `tree_b`, `added`, `removed`, `modified`, `diffs`, `binary` |
 | `waymark_log` | `all` (bool, default `false`), `limit` (int >= 1) | No (read-only) | `ok`, `active_branch`, `head_node_id`, `branches`, `nodes`, `ascii` |
+| `waymark_read_slice` | `blob_hash*` (64-hex sha256), `start_line` (int >= 1, default `1`), `end_line` (int >= 1, default `100`) | No (CAS read) | `ok`, `blob_hash`, `start_line`, `end_line`, `total_lines`, `content`, `truncated` |
+| `waymark_diff_since` | `checkpoint_id*` (str), `path_prefix` (str) | No (read-only) | `ok`, `checkpoint_id`, `path_prefix`, `tree_a`, `tree_b`, `added`, `removed`, `modified`, `binary`, `diff_text`, `diffs`, `spooled`, optional `blob_hash` |
+| `waymark_stats` | `branch` (str) | No (read-only) | `ok`, `branch`, `total_calls`, `by_mechanism`, `mechanism_details`, `replay_hits`, `replay_ref_hits`, `replay_hit_rate`, `total_raw_chars`, `total_emitted_chars`, `total_est_tokens_saved` |
 
 When a deterministic replay hit occurs, `structuredContent` also includes `replayed_from_node_id`, `replayed: true`, and `duration_ms: 0`.
 
 ---
 
-## 6. Configuring `.waymark/policy.json` & `.waymarkignore`
+## 6. Token-Saving Layer & `.waymark/config.json` (v1.1)
+
+Waymark v1.1 automatically prevents oversized tool outputs, repeated replay payloads, and stuck command loops from bloating agent context windows.
+
+### 1. CAS Output Spooling & Error-Weighted Slicing
+Whenever a tool output exceeds `effective_spool_chars`:
+1. The raw output is stored once in `.waymark/objects/` (CAS) under its SHA-256 `blob_hash`.
+2. Lines are selected and deduplicated:
+   - **`exit_code == 0` (or file reads / diffs):** `spool_head_lines` from the top + `spool_tail_lines` from the bottom.
+   - **`exit_code != 0`:** Scans for the **first** line matching `ERROR|FATAL|Exception:|Traceback|FAILURES|Caused by:` (case-insensitive) and merges an error window (`+/- error_window_radius`, capped at `max_error_window_lines`) with `head` and `tail`.
+   - Individual lines longer than `max_line_chars` are truncated with `... [truncated]`.
+3. A compact footer is appended so you can inspect omitted middle lines on demand via `waymark_read_slice(blob_hash, start_line, end_line)`:
+   `[waymark:cas_spool hash="<sha256>" ranges="<1-based-ranges>/<total_lines>" saved_tokens=~<est> — call waymark_read_slice(hash, start_line, end_line) to inspect]`
+
+### 2. Merkle Post-Mutation Deltas, Replay References & Loop Guard
+- **Post-Mutation Workspace Deltas:** When `waymark_write`, `waymark_patch`, `waymark_delete`, or `waymark_exec` mutates tracked workspace files (`pre_tree_hash != post_tree_hash`), a compact `workspace_delta` summary + unified diff hunks is attached (spooled via CAS if large). Use `waymark_diff_since(checkpoint_id, path_prefix)` to inspect cumulative changes since any earlier checkpoint.
+- **Replay Reference Deduplication:** When a deterministic call hits the replay cache for output already emitted earlier on the active branch (and `replay_dedup_mode == "reference"`), Waymark emits a lightweight pointer instead of repeating the payload:
+  `[waymark:replay_hit checkpoint="<id>" status="unchanged" raw_chars=<n> saved_tokens=~<est> — pass expand=true if full output is needed]`
+  Pass `expand=true` to retrieve the full un-deduplicated/un-spooled output.
+- **Loop Guard:** Tracks consecutive identical normalized command failures (`exit_code != 0`) on the active branch. On the 2nd+ consecutive identical failure, appends:
+  `[waymark:loop_guard] Identical command failed <count>x consecutively on branch "<branch>"; consider waymark_checkout to branch or roll back.`
+
+### 3. Repo Config (`.waymark/config.json`) & Policy Precedence
+
+`.waymark/config.json` is loaded lazily on demand with safe defaults when missing:
+
+```json
+{
+  "output_spool_chars": 4000,
+  "spool_head_lines": 25,
+  "spool_tail_lines": 35,
+  "error_window_radius": 5,
+  "max_error_window_lines": 15,
+  "max_line_chars": 500,
+  "replay_dedup_mode": "reference"
+}
+```
+
+Per-tool and per-command rules in `.waymark/policy.json` can override the spool threshold via `max_output_chars`:
+
+```json
+{
+  "allow_read": [
+    "**/*",
+    { "glob": "logs/*.log", "max_output_chars": 1500 }
+  ],
+  "allow_exec": [
+    "python",
+    { "command": "pytest", "max_output_chars": 8000 }
+  ],
+  "tool_rules": {
+    "waymark_diff_since": { "max_output_chars": 6000 }
+  }
+}
+```
+
+**Threshold Precedence:** `CapabilityPolicy` rule `max_output_chars` -> `.waymark/config.json` `output_spool_chars` -> `4000`.
+
+---
+
+## 7. Configuring `.waymark/policy.json` & `.waymarkignore`
 
 ### Anatomy of `.waymark/policy.json`
 
@@ -583,7 +659,7 @@ Thumbs.db
 
 ---
 
-## 7. Real-World Workflows & Troubleshooting
+## 8. Real-World Workflows & Troubleshooting
 
 ### Workflow A: Recovering From a Broken Multi-File Refactor
 
