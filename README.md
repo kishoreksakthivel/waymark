@@ -11,6 +11,13 @@
 
 ---
 
+## Documentation
+
+- **[User Guide](docs/USER_GUIDE.md)** — Beginner-to-power-developer handbook covering mental models, installation, 60-second quickstart, complete CLI reference, MCP configs (Claude Code, Cursor, Cline, Antigravity), `.waymark/policy.json` recipes, and troubleshooting.
+- **[Architecture & Internals](docs/INTERNALS.md)** — Deep-dive systems reference covering the two-tier CAS + SQLite WAL architecture, `stat_cache` fast-path, `O(changed)` delta restoration, `idx_replay_lookup`, pre-execution policy firewall, stdio MCP binary framing, and benchmark scaling analysis.
+
+---
+
 ## Architecture
 
 ```text

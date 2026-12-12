@@ -1,0 +1,615 @@
+# `waymark` v1.0 User Guide
+
+`waymark` is a local-first, zero-dependency Python (`>= 3.10`) execution sandbox, time-travel debugger, and MCP server for AI coding agents and developers. It intercepts file operations and shell commands, validates them against a workspace capability firewall, records every transition as a content-addressed Merkle snapshot in a SQLite execution DAG, and caches deterministic steps for 0 ms replay.
+
+---
+
+## 1. Mental Model: What `waymark` Is (and Isn't)
+
+### How `waymark` Compares to Git, `git stash`, and Containers
+
+| Tool | Primary Purpose | Granularity | Rewind / Branch Cost | Runtime Firewall | Token / Execution Memoization |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`git` / `git stash`** | Source control for human-authored commits | Manual commits or coarse stashes | Touches `.git` refs, index, or stash stack | None | None |
+| **Docker / VM Sandbox** | OS-level process & network isolation | Heavy container/image layers | Slow container rebuild or volume reset | Kernel/network isolation | None |
+| **`waymark` v1.0** | Execution DAG & capability firewall for agent loops | Every tool call (`read`, `write`, `patch`, `delete`, `exec`, `checkpoint`) | O(changed files) atomic restore without touching `.git` | Pre-execution path & command firewall (`.waymark/policy.json`) | 0 ms replay on matching `(pre_tree_hash, tool_name, args_hash)` |
+
+**What `waymark` IS:**
+- An **execution flight recorder** stored completely inside `.waymark/` alongside your project.
+- A **time-travel workspace switcher** that lets you rewind past broken edits or fork competing experiments (`fork-a`, `fork-b`) independently of Git.
+- A **pre-execution safety guardrail** that blocks path escapes (`../`, symlinks outside the workspace), secret reads (`.env*`, `*.pem`, `*.key`), and dangerous shell commands (`rm -rf`, `curl`, `git push`) before they run.
+- A **deterministic memoization cache** that skips re-running identical deterministic commands and file transformations when the starting workspace state matches.
+
+**What `waymark` IS NOT:**
+- It is **not** a replacement for `git` commits, remote syncing, or pull requests (in fact, `.waymark/` always ignores `.git/` and leaves `.git` history untouched).
+- It is **not** a kernel/OS container or VM: commands allowed in `allow_exec` run directly as child processes on your host OS inside `workspace_root`.
+- It **cannot** roll back external side effects outside the workspace (for example, an HTTP call or database write outside the repository if you explicitly allow such commands in `policy.json`).
+
+### Core Vocabulary
+
+| Term | Plain-English Meaning |
+| :--- | :--- |
+| **Node** (`node_id`) | A single recorded event in `.waymark/waymark.db` (`init`, `fs_read`, `fs_write`, `fs_patch`, `fs_delete`, `shell_exec`, or `checkpoint`), linked to its `parent_id`. |
+| **Tree Hash** (`tree_hash`) | A deterministic SHA-256 fingerprint of all tracked `(rel_path, blob_sha256)` pairs in the workspace at a given moment. Identical workspace contents always yield the exact same `tree_hash` across Windows, macOS, and Linux. |
+| **HEAD** (`head_node_id`) | A pointer stored in SQLite (`meta` table) tracking the node your workspace is currently at. New tool calls attach as children of `HEAD`. |
+| **Branch / Fork** (`branch_name`) | A named timeline inside the DAG (default: `main`). Running `waymark checkout <node_id> --branch <name>` rewinds the workspace to `<node_id>` and starts a new branch without overwriting the original branch's nodes. |
+| **Deterministic Replay** | When `replay_enabled=True` and a deterministic operation (`fs_read`, `fs_write`, `fs_patch`, `fs_delete`, or `shell_exec` with `deterministic=True`) runs from a `pre_tree_hash` and arguments already seen with `exit_code = 0`, `waymark` restores the recorded `post_tree_hash` and returns cached output in `0ms`. |
+| **Capability Policy** | The JSON firewall rules in `.waymark/policy.json` controlling which workspace paths may be read or written and which shell command prefixes are allowed or denied. |
+
+---
+
+## 2. Installation & Verification
+
+`waymark` requires **Python 3.10 or newer** and has **zero third-party runtime dependencies**.
+
+### Option A: Run Directly From the Repository (No Install Required)
+
+From the `waymark` repository root (or with the repo on `PYTHONPATH`):
+
+```bash
+python -m waymark --version
+```
+
+Expected output:
+
+```text
+waymark 1.0.0
+```
+
+### Option B: Offline Editable Install (`waymark` Console Command)
+
+Install the package locally into your Python environment with zero network lookups or build isolation downloads:
+
+```bash
+pip install --no-build-isolation --no-deps -e .
+```
+
+Verify the `waymark` CLI entrypoint and run the full standard-library test suite:
+
+```bash
+waymark --version
+python -m unittest discover -s tests -v
+```
+
+### Cross-Platform Verification Notes
+
+- **Windows (`cmd.exe` / PowerShell):**
+  - If `python` invokes a Microsoft Store alias that fails inside restricted shells, invoke your Python interpreter explicitly (for example, `& "C:\path\to\python.exe" -m waymark --version`).
+  - `waymark` explicitly enforces `encoding="utf-8"` for file I/O and injects `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` into `shell_exec` subprocesses so Windows `cp1252` defaults do not fail on Unicode source files.
+  - On Windows, `waymark mcp` forces `stdin` and `stdout` file descriptors to `O_BINARY` so newline-delimited JSON and `Content-Length` headers are never corrupted by `\r\n` translation.
+- **macOS / Linux:**
+  - All CLI commands and MCP framing behave identically; `shell_exec` delegates to `/bin/sh -c` via Python's `subprocess.run(..., shell=True)`.
+  - Relative paths in snapshots are always stored with POSIX forward slashes (`/`), so a workspace snapshot or hash computed on Windows matches macOS and Linux byte-for-byte.
+
+---
+
+## 3. 60-Second End-to-End Quickstart Walkthrough
+
+Assume you are inside a sample project folder containing `app.py` (`print("hello v1")\n`).
+
+### Step 1: Initialize `waymark`
+
+```bash
+waymark init
+```
+
+Output:
+
+```text
+Initialized Waymark in /path/to/project/.waymark
+  branch:  main
+  HEAD:    #1 (init)
+  tree:    7a9f3e12c8b4
+  tracked: 2 files
+  policy:  /path/to/project/.waymark/policy.json
+  ignore:  /path/to/project/.waymarkignore
+```
+
+### Step 2: Check Status
+
+```bash
+waymark status
+```
+
+Output:
+
+```text
+Workspace:     /path/to/project
+Active branch: main
+HEAD node:     #1 (init)
+HEAD tree:     7a9f3e12c8b4d0e1...
+Live tree:     7a9f3e12c8b4d0e1... (clean)
+Tracked files: 2 (stat_cache hits=2, misses=0)
+Policy:        read=['**/*'], write=['**/*'], deny_globs=8, allow_exec=['python', 'python3', 'pytest', 'ruff', 'unittest', 'git status', 'git diff', 'git log', 'echo'], deny_exec=13
+```
+
+### Step 3: Execute Sandboxed Commands (`waymark exec`)
+
+Run two deterministic mutations through `waymark exec`:
+
+```bash
+waymark exec --deterministic -- python -c "open('app.py', 'w', encoding='utf-8').write('print(\"hello v2\")\n')"
+waymark exec --deterministic -- python -c "open('app.py', 'w', encoding='utf-8').write('print(\"broken v3\")\n'); open('scratch.txt', 'w', encoding='utf-8').write('temp\n')"
+```
+
+Each run prints a summary line to `stderr`:
+
+```text
+[waymark #2] exit=0 duration=38ms tree=4c19d802a911
+[waymark #3] exit=0 duration=41ms tree=9e0411ab7c20
+```
+
+### Step 4: Inspect the DAG (`waymark log`)
+
+```bash
+waymark log --all
+```
+
+Output:
+
+```text
+* #1 [main] init workspace-root (2 tracked) 3ms
+* #2 [main] shell_exec "python -c "open('app.py', 'w', encoding='utf..." (1 changed) 38ms
+* #3 [main] shell_exec "python -c "open('app.py', 'w', encoding='utf..." (2 changed) [HEAD] 41ms
+```
+
+### Step 5: Rewind and Fork (`waymark checkout`)
+
+Node `#3` introduced a broken state (`broken v3` and `scratch.txt`). Rewind to node `#2` on a fresh branch called `fix-branch`:
+
+```bash
+waymark checkout 2 --branch fix-branch
+```
+
+Output:
+
+```text
+Checked out #2 on branch [fix-branch] (tree=4c19d802a911)
+  written=1, deleted=1, unchanged=2
+```
+
+`app.py` is back to `print("hello v2")`, and `scratch.txt` is deleted, while node `#3` remains preserved on branch `main`.
+
+### Step 6: Compare Any Two Nodes (`waymark diff`)
+
+Inspect the exact changes between node `#2` and node `#3`:
+
+```bash
+waymark diff 2 3
+```
+
+Output:
+
+```text
+Diff #2 (4c19d802a911) -> #3 (9e0411ab7c20)
+Added (1): scratch.txt
+Removed (0): none
+Modified (1): app.py
+
+--- a/app.py
++++ b/app.py
+@@ -1 +1 @@
+-print("hello v2")
++print("broken v3")
+
+--- /dev/null
++++ b/scratch.txt
+@@ -0,0 +1 @@
++temp
+```
+
+### Step 7: Deterministically Replay a Lineage (`waymark replay`)
+
+Replay the exact sequence from node `#1` up to node `#3` onto a new replay branch:
+
+```bash
+waymark replay 3 --from 1
+```
+
+Output:
+
+```text
+Replayed #1 -> #3 on branch [replay-3] (new HEAD=#5)
+  total_steps:   2
+  cache_hits:    2
+  re_executions: 0
+  - orig #2 -> #4 shell_exec [HIT 0ms] exit=0
+  - orig #3 -> #5 shell_exec [HIT 0ms] exit=0
+```
+
+Neither command spawned a Python subprocess—both hit the `idx_replay_lookup` cache in `0ms`.
+
+### Step 8: Prune Unreachable Objects (`waymark gc`)
+
+```bash
+waymark gc
+```
+
+Output:
+
+```text
+GC complete:
+  live_nodes:      5
+  live_trees:      3
+  live_blobs:      4
+  removed_trees:   0
+  removed_blobs:   0
+  reclaimed_space: 0 B (0 bytes)
+```
+
+---
+
+## 4. CLI Command Reference
+
+All commands accept two global options placed **before** the subcommand:
+
+- `-C <path>`, `--workspace <path>`: Target workspace root (defaults to `.`).
+- `--version`: Print `waymark 1.0.0` and exit.
+
+```bash
+waymark -C /path/to/repo status
+```
+
+> **Note:** Read/history commands (`status`, `log`, `checkout`, `diff`, `branch`, `replay`, `gc`) require `.waymark/waymark.db` to already exist and exit with code `1` if the workspace has not been initialized.
+
+### `waymark init`
+
+Initializes `.waymark/`, writes `.waymark/policy.json` and `.waymarkignore` if missing, snapshots the workspace, and records root node `#1` (`tool_name="init"`).
+
+- **Syntax:** `waymark init [--force]`
+- **Flags:**
+  - `--force`: Overwrites `.waymark/policy.json` and `.waymarkignore` with defaults and records a fresh `init` node even if already initialized.
+- **Without `--force` on an already-initialized repo:** Preserves existing config and DAG history and prints the current `HEAD` summary.
+
+### `waymark status`
+
+Displays the active branch, `HEAD` node ID, `HEAD` tree hash vs. live workspace tree hash (`(clean)` or `(uncommitted changes)`), tracked file count with `stat_cache` hit/miss telemetry, and a policy summary.
+
+- **Syntax:** `waymark status`
+
+### `waymark log`
+
+Renders an ASCII execution history showing node IDs (`#n`), branch tags (`[main]`), `[HEAD]` marker, tool name, summarized arguments, changed/tracked file counts, `[replayed]` badge, non-zero `[exit=N]` badge, and latency (`ms`).
+
+- **Syntax:** `waymark log [--all] [--limit N]`
+- **Flags:**
+  - `--all`: Renders the full branching DAG across all branches (using `|-- [branch]` forks) instead of only the linear ancestor chain of `HEAD`.
+  - `--limit N`: Limits output to the most recent `N` nodes (or `N` rendered lines when `--all` is set).
+
+### `waymark checkout`
+
+Time-travels to any recorded `node_id`, restoring the workspace atomically to that node's `post_tree_hash` and moving `HEAD`.
+
+- **Syntax:** `waymark checkout <node_id> [--branch NAME]`
+- **Flags:**
+  - `--branch NAME`: Switches to or creates branch `NAME` at `<node_id>`. When omitted, `active_branch` switches to the checked-out node's recorded branch.
+- **Safety:** Never deletes files ignored by `.waymarkignore` (such as `.git/`, `.venv/`, `node_modules/`).
+
+### `waymark diff`
+
+Compares the `post_tree_hash` of two nodes, printing added, removed, modified, and binary file lists along with unified diffs (`difflib.unified_diff`) for UTF-8 text files.
+
+- **Syntax:** `waymark diff <node_a> <node_b>`
+
+### `waymark branch`
+
+Lists existing branches with their latest tip node IDs, or switches/creates a named branch at `--at` (or current `HEAD`).
+
+- **Syntax:** `waymark branch [name] [--at NODE_ID]`
+- **Examples:**
+  ```bash
+  waymark branch                    # Lists all branches, marking active branch with *
+  waymark branch alt-fix            # Branches at current HEAD
+  waymark branch alt-fix --at 4     # Checks out node #4 onto branch alt-fix
+  ```
+
+### `waymark exec`
+
+Runs a shell command through `WaymarkEngine.shell_exec`, checking `.waymark/policy.json` beforehand and snapshotting workspace mutations before and after execution.
+
+- **Syntax:** `waymark exec [--deterministic] [--timeout SEC] -- <command...>`
+- **Flags:**
+  - `--deterministic`: Marks `is_deterministic=1` so future identical runs from the same `pre_tree_hash` hit the 0 ms replay cache.
+  - `--timeout SEC`: Timeout in seconds (default: `30`). Timed-out commands record `exit_code=124` and still capture partial filesystem deltas.
+- **Exit Codes:**
+  - Returns the child process's `exit_code` (or `124` on timeout).
+  - Returns `2` if blocked by `CapabilityPolicy` (`PolicyViolationError`).
+- **Windows vs. POSIX Token Handling:** When multiple tokens follow `--` (such as `waymark exec -- python -c "print(1)"`), `waymark` uses `subprocess.list2cmdline` on Windows and `shlex.join` on POSIX so paths with spaces and quoted `-c` bodies stay intact. Pass a single quoted string if you intentionally want shell chaining like `"pytest -q && echo done"`.
+
+### `waymark replay`
+
+Replays recorded tool invocations along the ancestor lineage from `--from` (or the root node) up to `<target_node_id>` on a replay branch, reporting `cache_hits` vs. `re_executions`.
+
+- **Syntax:** `waymark replay <target_node_id> [--from NODE_ID] [--branch NAME]`
+- **Flags:**
+  - `--from NODE_ID`: Ancestor node ID to check out before replaying subsequent steps (defaults to the earliest root in `target_node_id`'s lineage).
+  - `--branch NAME`: Branch name for replayed nodes (defaults to `replay-<target_node_id>`, auto-suffixed `-2`, `-3`, etc. if that branch already exists).
+
+### `waymark gc`
+
+Runs mark-and-sweep garbage collection across `nodes`, `trees`, `stat_cache`, and `.waymark/objects/`, removing unreachable tree snapshots and unreferenced CAS blobs and printing reclaimed bytes.
+
+- **Syntax:** `waymark gc`
+
+### `waymark mcp`
+
+Launches the zero-dependency JSON-RPC 2.0 `stdio` MCP server anchored to `-C/--workspace`.
+
+- **Syntax:** `waymark [-C WORKSPACE] mcp` (or standalone `python -m waymark.mcp_server [-C WORKSPACE]`)
+
+---
+
+## 5. Wiring `waymark` into AI Coding Agents (MCP Setup)
+
+### Client Configurations
+
+Replace `/path/to/your/workspace` with the absolute path to your project root. Using `python -m waymark` works even without installing the package; if installed via `pip install -e .`, you can substitute `"command": "waymark"` and omit `"-m", "waymark"`.
+
+#### Claude Code (`.mcp.json` or `~/.claude.json`)
+
+```json
+{
+  "mcpServers": {
+    "waymark": {
+      "command": "python",
+      "args": ["-m", "waymark", "-C", "/path/to/your/workspace", "mcp"],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}
+```
+
+#### Cursor (`.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "waymark": {
+      "command": "python",
+      "args": ["-m", "waymark", "-C", "/path/to/your/workspace", "mcp"],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}
+```
+
+#### Cline (VS Code `cline_mcp_settings.json`)
+
+```json
+{
+  "mcpServers": {
+    "waymark": {
+      "command": "python",
+      "args": ["-m", "waymark", "-C", "/path/to/your/workspace", "mcp"],
+      "env": {
+        "PYTHONUTF8": "1"
+      },
+      "disabled": false
+    }
+  }
+}
+```
+
+#### Google Antigravity (`mcp_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "waymark": {
+      "command": "python",
+      "args": ["-m", "waymark", "-C", "/path/to/your/workspace", "mcp"],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}
+```
+
+> **Windows Path Escaping Tips:**
+> - In JSON configs, always double backslashes (`"C:\\Users\\Alice\\projects\\my-app"`) or use forward slashes (`"C:/Users/Alice/projects/my-app"`).
+> - If your repo isn't installed via `pip install -e .` and `python` is started from another working directory, add `"PYTHONPATH": "C:\\path\\to\\waymark"` inside `"env"`, or point `"command"` directly at the exact `python.exe` inside your virtual environment/uv installation.
+
+### Recommended Agent Instruction Snippet (`CLAUDE.md` / `.cursorrules`)
+
+Add these instructions to your repository's agent rules so the model uses `waymark` consistently:
+
+```markdown
+## Waymark Sandbox Workflow
+- Use `waymark_read`, `waymark_write`, `waymark_patch`, `waymark_delete`, and `waymark_exec` for workspace edits and test runs so every step is captured in the execution DAG.
+- Before any multi-file refactor or risky command, call `waymark_checkpoint` with a short label (e.g. `"pre-auth-refactor"`).
+- Pass `deterministic: true` to `waymark_exec` for repeatable builds, linters, and test commands so rewound branches hit the 0ms replay cache.
+- If an edit or refactor breaks tests, inspect `waymark_log` / `waymark_diff` and rewind via `waymark_checkout` with a descriptive `branch_name` rather than manually reverting files.
+```
+
+### MCP Tool Reference (All 9 Tools)
+
+Every `tools/call` response returns `content: [{"type": "text", "text": "..."}]`, `structuredContent` (the structured dictionary below), and `isError` (`true` on policy violation, missing node/tree, invalid args, or `ok: false`).
+
+| Tool Name | Arguments (`*` = required) | Triggers 0ms Replay? | `structuredContent` Fields |
+| :--- | :--- | :--- | :--- |
+| `waymark_read` | `path*` (str), `start_line` (int >= 1), `end_line` (int >= 1) | **Yes** | `ok`, `exit_code`, `path`, `content`, `total_lines`, `start_line`, `end_line`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
+| `waymark_write` | `path*` (str), `content*` (str) | **Yes** | `ok`, `exit_code`, `path`, `bytes_written`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
+| `waymark_patch` | `path*` (str), `search*` (str), `replace*` (str) | **Yes** | `ok`, `exit_code`, `path`, `replacements`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
+| `waymark_delete` | `path*` (str) | **Yes** | `ok`, `exit_code`, `path`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
+| `waymark_exec` | `command*` (str), `timeout_sec` (int >= 1, default `30`), `deterministic` (bool, default `false`) | **Only if `deterministic=true`** | `ok`, `exit_code`, `command`, `stdout`, `stderr`, `timed_out`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
+| `waymark_checkpoint` | `label` (str, default `"checkpoint"`) | No | `ok`, `label`, `total_files`, `warnings`, `exit_code`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
+| `waymark_checkout` | `node_id*` (int >= 1), `branch_name` (str) | No (restores tree) | `ok`, `node_id`, `branch_name`, `tree_hash`, `restore` (`{tree_hash, written, deleted, unchanged}`) |
+| `waymark_diff` | `node_a*` (int >= 1), `node_b*` (int >= 1) | No (read-only) | `ok`, `node_a`, `node_b`, `tree_a`, `tree_b`, `added`, `removed`, `modified`, `diffs`, `binary` |
+| `waymark_log` | `all` (bool, default `false`), `limit` (int >= 1) | No (read-only) | `ok`, `active_branch`, `head_node_id`, `branches`, `nodes`, `ascii` |
+
+When a deterministic replay hit occurs, `structuredContent` also includes `replayed_from_node_id`, `replayed: true`, and `duration_ms: 0`.
+
+---
+
+## 6. Configuring `.waymark/policy.json` & `.waymarkignore`
+
+### Anatomy of `.waymark/policy.json`
+
+`waymark init` generates `.waymark/policy.json` with these exact defaults:
+
+```json
+{
+  "allow_read": ["**/*"],
+  "allow_write": ["**/*"],
+  "deny_globs": [
+    ".env",
+    ".env*",
+    "*.pem",
+    "*.key",
+    ".git",
+    ".git/**",
+    ".waymark",
+    ".waymark/**"
+  ],
+  "allow_exec": [
+    "python",
+    "python3",
+    "pytest",
+    "ruff",
+    "unittest",
+    "git status",
+    "git diff",
+    "git log",
+    "echo"
+  ],
+  "deny_exec_patterns": [
+    "rm -rf",
+    "rm -fr",
+    "del /s",
+    "rmdir /s",
+    "git push",
+    "git reset --hard",
+    "curl",
+    "wget",
+    "Invoke-WebRequest",
+    "Invoke-RestMethod",
+    "iwr",
+    "ssh",
+    "scp"
+  ]
+}
+```
+
+**Rule Evaluation Order:**
+1. **Workspace Confinement:** Every path is resolved via `Path.resolve(strict=False)` and must be strictly inside `workspace_root` (blocking `../` traversal, external absolute paths, workspace root `.` itself, and symlinks pointing outside).
+2. **`deny_globs` Always Wins:** Both the resolved path and the lexical path inside the workspace are checked against `deny_globs` (including ancestor directories). Even if `allow_write` is `["**/*"]`, writing `.env.local` or `.git/config` is blocked.
+3. **`allow_read` / `allow_write`:** Must match at least one glob for the requested operation.
+4. **Command Firewall (`allow_exec` & `deny_exec_patterns`):** First checks the entire command string against `deny_exec_patterns` (case-insensitive, word/executable boundary-aware). Next splits the command on unquoted `;`, `&&`, `||`, `|`, and newlines, and checks that **every** segment matches a prefix in `allow_exec` (or `"*"` if wildcarded).
+
+### Policy Recipes
+
+#### Recipe 1: Strict Read-Only Audit Mode
+
+Allow an agent to inspect source code and run read-only `git status` / `git diff`, while forbidding all file writes and arbitrary command execution:
+
+```json
+{
+  "allow_read": ["**/*"],
+  "allow_write": [],
+  "deny_globs": [".env", ".env*", "*.pem", "*.key", ".git", ".git/**", ".waymark", ".waymark/**"],
+  "allow_exec": ["git status", "git diff", "git log"],
+  "deny_exec_patterns": ["rm -rf", "curl", "wget", "Invoke-WebRequest", "ssh", "git push"]
+}
+```
+
+#### Recipe 2: Scoped Refactor Mode
+
+Allow edits only to `src/**` and `tests/**`, read-only access elsewhere, and allow running `pytest` and `ruff` only:
+
+```json
+{
+  "allow_read": ["**/*"],
+  "allow_write": ["src/**", "tests/**"],
+  "deny_globs": [".env", ".env*", "*.pem", "*.key", "secrets/**", ".git", ".git/**", ".waymark", ".waymark/**"],
+  "allow_exec": ["pytest", "ruff", "python -m unittest", "git status", "git diff"],
+  "deny_exec_patterns": ["rm -rf", "rm -fr", "del /s", "rmdir /s", "git push", "git reset --hard", "curl", "wget", "Invoke-WebRequest", "iwr", "ssh", "scp"]
+}
+```
+
+#### Recipe 3: Full Local Sandbox Mode
+
+Permit arbitrary local scripts and build tools (`"*"` in `allow_exec`) while still blocking destructive/network exfiltration patterns and protecting secrets:
+
+```json
+{
+  "allow_read": ["**/*"],
+  "allow_write": ["**/*"],
+  "deny_globs": [".env", ".env*", "*.pem", "*.key", ".git", ".git/**", ".waymark", ".waymark/**"],
+  "allow_exec": ["*"],
+  "deny_exec_patterns": [
+    "rm -rf",
+    "rm -fr",
+    "del /s",
+    "rmdir /s",
+    "git push",
+    "git reset --hard",
+    "curl",
+    "wget",
+    "Invoke-WebRequest",
+    "Invoke-RestMethod",
+    "iwr",
+    "ssh",
+    "scp"
+  ]
+}
+```
+
+### `.waymarkignore` & Binary Size Protection
+
+Default `.waymarkignore` created by `waymark init`:
+
+```gitignore
+# Waymark default ignore patterns
+.git/
+.waymark/
+__pycache__/
+*.py[cod]
+node_modules/
+target/
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+```
+
+- **Hard-enforced ignores:** `.git` and `.waymark` are always ignored in `IgnoreMatcher` even if removed from `.waymarkignore` or negated with `!`.
+- **Supported syntax:** Comments (`#`), blank lines, unanchored globs (`*.pyc`), anchored/slash paths (`/root.txt`, `logs/**/*.log`), directory-only patterns (`build/`), and negations (`!important.log`).
+- **Large binary threshold (`max_file_size_bytes`):** Defaults to `10 * 1024 * 1024` (**10 MB**). Any tracked file larger than `max_file_size_bytes` is skipped during `snapshot()` with a recorded warning (`"Skipped oversized file (...): <rel_path>"`), preventing multi-hundred-megabyte artifacts from stalling snapshots or bloating `.waymark/objects/`.
+
+---
+
+## 7. Real-World Workflows & Troubleshooting
+
+### Workflow A: Recovering From a Broken Multi-File Refactor
+
+1. Before starting, create a checkpoint (`waymark_checkpoint(label="pre-refactor")`, say node `#4`).
+2. Agent runs `waymark_write` / `waymark_patch` across 6 files (nodes `#5..#10`), then runs `waymark_exec("pytest -q", deterministic=True)` (node `#11`) which fails.
+3. Call `waymark_checkout(node_id=4, branch_name="refactor-attempt-2")`. All 6 files are restored cleanly to node `#4`.
+4. If the new attempt shares any identical opening steps (such as reading files or rewriting the first helper identically), `waymark` replays those nodes in `0ms` from cache and only re-executes where the new path diverges.
+
+### Workflow B: Comparing Two Competing Fixes Side-by-Side
+
+1. From checkpoint `#4`, agent implements Fix A on branch `fix-a`, ending at node `#8`, and runs `pytest`.
+2. Checkout node `#4` onto branch `fix-b`: `waymark checkout 4 --branch fix-b`.
+3. Agent implements Fix B, ending at node `#12`.
+4. Compare both completed solutions directly without merging or juggling `git stash`:
+   ```bash
+   waymark diff 8 12
+   ```
+5. Check out whichever winner (`waymark checkout 8` or `waymark checkout 12`) leaves the cleaner diff and passing test suite.
+
+### Troubleshooting & Common Pitfalls
+
+| Symptom / Error | Cause | Fix |
+| :--- | :--- | :--- |
+| `PolicyViolationError` (`rule="workspace_confinement"`) | Target path uses `../`, is outside `workspace_root`, or traverses a symlink pointing outside. | Keep all paths relative to `workspace_root` (or inside it). Never target `.` directly. |
+| `PolicyViolationError` (`rule="deny_globs:.env*"`) | Attempted read/write on `.env`, `*.pem`, `*.key`, `.git/**`, or `.waymark/**`. | Intentional security boundary. Edit `.waymark/policy.json` manually outside the sandbox only if an exception is truly needed. |
+| `PolicyViolationError` (`rule="allow_exec"` or `deny_exec_patterns:...`) | Shell command starts with an unlisted binary (or chains an unlisted command after `&&` / `;`) or matches `deny_exec_patterns`. | Add the needed safe binary prefix (e.g., `"cargo test"`, `"npm test"`) to `allow_exec` in `.waymark/policy.json`. |
+| Stale cached output after `--deterministic` | Marked a non-deterministic command (e.g. one reading system clock, random numbers, or external APIs) with `deterministic=True` / `--deterministic`. | Only pass `--deterministic` / `deterministic=True` for pure, workspace-determined commands. Re-run without `--deterministic` to force fresh execution. |
+| `waymark status` fails with `"Waymark is not initialized"` | `.waymark/waymark.db` does not exist yet in the target directory. | Run `waymark init` (or pass `-C /path/to/initialized/workspace`). |
+| Windows `cp1252` or CRLF surprises | External Windows tools emitting `cp1252` or `\r\n` vs `waymark`'s UTF-8 LF writes. | `waymark` writes UTF-8 bytes directly without `\r\n` translation and decodes child outputs with `encoding="utf-8", errors="replace"`. Keep `PYTHONUTF8=1` set in MCP server `env`. |
