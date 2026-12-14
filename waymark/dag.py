@@ -1077,13 +1077,63 @@ class ExecutionDAG:
             tree_rows = self.conn.execute(
                 "SELECT tree_hash, entries_json FROM trees;"
             ).fetchall()
+            parsed_trees: dict[str, Any] = {
+                str(tree_hash): json.loads(entries_json)
+                for tree_hash, entries_json in tree_rows
+            }
 
+            def _resolve_tree_dict(target_hash: str) -> dict[str, str]:
+                chain: list[dict[str, Any]] = []
+                cur = target_hash
+                seen: set[str] = set()
+                base_entries: dict[str, str] = {}
+                while cur in parsed_trees and cur not in seen:
+                    seen.add(cur)
+                    raw = parsed_trees[cur]
+                    if isinstance(raw, list):
+                        base_entries = {str(p): str(s) for p, s in raw}
+                        break
+                    if isinstance(raw, dict) and "base" in raw:
+                        chain.append(raw)
+                        cur = str(raw["base"])
+                        continue
+                    break
+                for delta in reversed(chain):
+                    for del_p in delta.get("deletes", ()):
+                        base_entries.pop(str(del_p), None)
+                    for up_p, up_s in delta.get("upserts", ()):
+                        base_entries[str(up_p)] = str(up_s)
+                return base_entries
+
+            def _needs_materialization(target_hash: str) -> bool:
+                cur = target_hash
+                seen: set[str] = set()
+                while cur in parsed_trees and cur not in seen:
+                    seen.add(cur)
+                    raw = parsed_trees[cur]
+                    if isinstance(raw, list):
+                        return False
+                    if isinstance(raw, dict) and "base" in raw:
+                        base_h = str(raw["base"])
+                        if base_h not in referenced_trees:
+                            return True
+                        cur = base_h
+                        continue
+                    return False
+                return False
+
+            materialized_updates: list[tuple[str, str]] = []
             unreachable_trees: list[tuple[str,]] = []
-            for tree_hash, entries_json in tree_rows:
-                t_hash = str(tree_hash)
+            for t_hash in parsed_trees:
                 if t_hash in referenced_trees:
-                    for _, blob_sha in json.loads(entries_json):
-                        referenced_blobs.add(str(blob_sha))
+                    resolved = _resolve_tree_dict(t_hash)
+                    for blob_sha in resolved.values():
+                        referenced_blobs.add(blob_sha)
+                    if _needs_materialization(t_hash):
+                        full_json = json.dumps(
+                            sorted(resolved.items()), separators=(",", ":")
+                        )
+                        materialized_updates.append((full_json, t_hash))
                 else:
                     unreachable_trees.append((t_hash,))
 
@@ -1093,6 +1143,11 @@ class ExecutionDAG:
                 self.merkle.cas.object_disk_size(sha) for sha in unreachable_blobs
             )
 
+            if materialized_updates:
+                self.conn.executemany(
+                    "UPDATE trees SET entries_json = ? WHERE tree_hash = ?;",
+                    materialized_updates,
+                )
             if unreachable_trees:
                 self.conn.executemany(
                     "DELETE FROM trees WHERE tree_hash = ?;",

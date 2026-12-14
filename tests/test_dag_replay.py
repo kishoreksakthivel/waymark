@@ -219,6 +219,81 @@ class TestExecutionDAGAndReplay(unittest.TestCase):
             "keep me forever\n",
         )
 
+    def test_gc_materializes_live_delta_tree_before_deleting_unreachable_base(self) -> None:
+        import json, hashlib, time
+
+        self.engine.init()
+        base_entries = {f"m_{i:04d}.txt": "b" * 64 for i in range(2100)}
+        f = self.workspace / "keep.txt"
+        f.write_text("v1\n", encoding="utf-8")
+        base_entries["keep.txt"] = self.engine.merkle.cas.put_bytes(b"v1\n")
+        base_json = json.dumps(sorted(base_entries.items()), separators=(",", ":"))
+        base_hash = hashlib.sha256(base_json.encode("utf-8")).hexdigest()
+        with self.engine.dag.conn:
+            self.engine.dag.conn.execute(
+                "INSERT OR IGNORE INTO trees (tree_hash, entries_json, created_at) VALUES (?, ?, ?);",
+                (base_hash, base_json, time.time()),
+            )
+
+        # Chain n_temp (base_hash) -> n_mid (delta_1) -> n_leaf (delta_2), then delete n_temp & n_mid.
+        n_temp = self.engine.dag.record_node(
+            tool_name="checkpoint",
+            args_json="{}",
+            args_hash="0" * 64,
+            pre_tree_hash=base_hash,
+            post_tree_hash=base_hash,
+            output_json="{}",
+            exit_code=0,
+            effect_kind="checkpoint",
+            is_deterministic=False,
+            duration_ms=0,
+            branch_name="temp-branch",
+        )
+        self.engine.merkle.invalidate_tree_cache()
+        f.write_bytes(b"v2\n")
+        delta_1 = self.engine.merkle.snapshot_paths(["keep.txt"], base_tree_hash=base_hash)
+        n_mid = self.engine.dag.record_node(
+            tool_name="fs_write",
+            args_json="{}",
+            args_hash="1" * 64,
+            pre_tree_hash=base_hash,
+            post_tree_hash=delta_1,
+            output_json="{}",
+            exit_code=0,
+            effect_kind="direct_write",
+            is_deterministic=True,
+            duration_ms=0,
+            parent_id=n_temp,
+            branch_name="temp-branch",
+        )
+        f.write_bytes(b"v3\n")
+        delta_hash = self.engine.merkle.snapshot_paths(["keep.txt"], base_tree_hash=delta_1)
+        self.engine.dag.record_node(
+            tool_name="fs_write",
+            args_json="{}",
+            args_hash="2" * 64,
+            pre_tree_hash=delta_1,
+            post_tree_hash=delta_hash,
+            output_json="{}",
+            exit_code=0,
+            effect_kind="direct_write",
+            is_deterministic=True,
+            duration_ms=0,
+            parent_id=1,
+            branch_name="survivor",
+        )
+        with self.engine.dag.conn:
+            self.engine.dag.conn.execute("DELETE FROM nodes WHERE node_id IN (?, ?);", (n_temp, n_mid))
+
+        gc_stats = self.engine.dag.gc()
+        self.assertGreaterEqual(gc_stats["removed_trees"], 1)
+        self.engine.merkle.invalidate_tree_cache()
+        self.assertEqual(len(self.engine.merkle.get_tree_entries(delta_hash)), 2101)
+        self.assertEqual(
+            self.engine.merkle.get_tree_entries(delta_hash)["keep.txt"],
+            hashlib.sha256(b"v3\n").hexdigest(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

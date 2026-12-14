@@ -294,6 +294,22 @@ class TestWaymarkMCPServer(unittest.TestCase):
             self.assertFalse(r_ckpt["isError"])
             n_start = r_ckpt["structuredContent"]["node_id"]
 
+            # Checkpoint supports optional verbose flag without failing schema validation
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 401,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "waymark_checkpoint",
+                        "arguments": {"label": "start-verbose", "verbose": True},
+                    },
+                }
+            )
+            r_ckpt_v = recv()["result"]
+            self.assertFalse(r_ckpt_v["isError"])
+            n_start = r_ckpt_v["structuredContent"]["node_id"]
+
             send(
                 {
                     "jsonrpc": "2.0",
@@ -329,6 +345,11 @@ class TestWaymarkMCPServer(unittest.TestCase):
             )
             r_patch = recv()["result"]
             self.assertFalse(r_patch["isError"])
+            self.assertNotIn("\n  ", r_patch["content"][0]["text"])
+            self.assertEqual(
+                json.loads(r_patch["content"][0]["text"]),
+                r_patch["structuredContent"],
+            )
             n_patch = r_patch["structuredContent"]["node_id"]
 
             send(

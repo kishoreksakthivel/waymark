@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import difflib
 import hashlib
@@ -10,10 +11,11 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 from waymark.cas import (
     ContentAddressableStore,
@@ -25,6 +27,106 @@ from waymark.cas import (
 
 DEFAULT_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 _HARD_IGNORED_NAMES = frozenset({".git", ".waymark"})
+
+
+class _BucketedTreeIndex:
+    """In-memory sorted bucket index for O(B) incremental canonical SHA-256 hashing."""
+
+    _BUCKET_SIZE = 512
+    _MAX_BUCKET = 1024
+
+    def __init__(self, entries: dict[str, str]) -> None:
+        self.entries = dict(entries)
+        self.bucket_heads: list[str] = []
+        self.buckets_keys: list[list[str]] = []
+        self.buckets_items: list[list[tuple[str, str]]] = []
+        self.bucket_bytes: list[bytes] = []
+
+        sorted_items = sorted(self.entries.items())
+        for start in range(0, len(sorted_items), self._BUCKET_SIZE):
+            chunk = sorted_items[start : start + self._BUCKET_SIZE]
+            self.bucket_heads.append(chunk[0][0])
+            self.buckets_keys.append([k for k, _ in chunk])
+            self.buckets_items.append(list(chunk))
+            self.bucket_bytes.append(self._encode_chunk(chunk))
+
+    @staticmethod
+    def _encode_chunk(chunk: Sequence[tuple[str, str]]) -> bytes:
+        return json.dumps(chunk, separators=(",", ":")).encode("utf-8")[1:-1]
+
+    def upsert(self, rel_posix: str, blob_sha256: str) -> None:
+        self.entries[rel_posix] = blob_sha256
+        pair = (rel_posix, blob_sha256)
+        if not self.buckets_keys:
+            self.bucket_heads.append(rel_posix)
+            self.buckets_keys.append([rel_posix])
+            self.buckets_items.append([pair])
+            self.bucket_bytes.append(self._encode_chunk([pair]))
+            return
+
+        bi = bisect.bisect_right(self.bucket_heads, rel_posix) - 1
+        if bi < 0:
+            bi = 0
+        keys = self.buckets_keys[bi]
+        items = self.buckets_items[bi]
+        pos = bisect.bisect_left(keys, rel_posix)
+
+        if pos < len(keys) and keys[pos] == rel_posix:
+            items[pos] = pair
+            self.bucket_bytes[bi] = self._encode_chunk(items)
+            return
+
+        keys.insert(pos, rel_posix)
+        items.insert(pos, pair)
+        self.bucket_heads[bi] = keys[0]
+
+        if len(keys) > self._MAX_BUCKET:
+            mid = len(keys) // 2
+            left_keys, right_keys = keys[:mid], keys[mid:]
+            left_items, right_items = items[:mid], items[mid:]
+            self.buckets_keys[bi] = left_keys
+            self.buckets_items[bi] = left_items
+            self.bucket_heads[bi] = left_keys[0]
+            self.bucket_bytes[bi] = self._encode_chunk(left_items)
+
+            self.buckets_keys.insert(bi + 1, right_keys)
+            self.buckets_items.insert(bi + 1, right_items)
+            self.bucket_heads.insert(bi + 1, right_keys[0])
+            self.bucket_bytes.insert(bi + 1, self._encode_chunk(right_items))
+        else:
+            self.bucket_bytes[bi] = self._encode_chunk(items)
+
+    def delete(self, rel_posix: str) -> None:
+        if rel_posix not in self.entries:
+            return
+        del self.entries[rel_posix]
+        bi = bisect.bisect_right(self.bucket_heads, rel_posix) - 1
+        if bi < 0:
+            return
+        keys = self.buckets_keys[bi]
+        items = self.buckets_items[bi]
+        pos = bisect.bisect_left(keys, rel_posix)
+        if pos >= len(keys) or keys[pos] != rel_posix:
+            return
+        del keys[pos]
+        del items[pos]
+        if not keys:
+            del self.bucket_heads[bi]
+            del self.buckets_keys[bi]
+            del self.buckets_items[bi]
+            del self.bucket_bytes[bi]
+        else:
+            self.bucket_heads[bi] = keys[0]
+            self.bucket_bytes[bi] = self._encode_chunk(items)
+
+    def compute_hash(self) -> str:
+        hasher = hashlib.sha256(b"[")
+        for idx, chunk_bytes in enumerate(self.bucket_bytes):
+            if idx > 0:
+                hasher.update(b",")
+            hasher.update(chunk_bytes)
+        hasher.update(b"]")
+        return hasher.hexdigest()
 
 
 class TreeNotFoundError(WaymarkStorageError, KeyError):
@@ -46,13 +148,14 @@ class SnapshotStats:
 
 @dataclass(frozen=True)
 class _IgnoreRule:
-    """Compiled ignore rule parsed from `.waymarkignore`."""
+    """Compiled ignore rule parsed from `.waymarkignore` / `.gitignore`."""
 
     raw: str
     negated: bool
     dir_only: bool
     anchored: bool
     regex: re.Pattern[str]
+    dir_all_regex: re.Pattern[str] | None = None
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -152,12 +255,19 @@ def _parse_ignore_line(line: str) -> _IgnoreRule | None:
     elif "/" in stripped:
         anchored = True
 
+    dir_all_regex: re.Pattern[str] | None = None
+    if not dir_only and stripped.endswith("/**"):
+        prefix_pat = stripped[:-3]
+        if prefix_pat:
+            dir_all_regex = _glob_to_regex(prefix_pat)
+
     return _IgnoreRule(
         raw=line.strip(),
         negated=negated,
         dir_only=dir_only,
         anchored=anchored,
         regex=_glob_to_regex(stripped),
+        dir_all_regex=dir_all_regex,
     )
 
 
@@ -209,6 +319,12 @@ class IgnoreMatcher:
             return any(rule.regex.match(segment) for segment in candidate_dirs)
 
         if rule.anchored:
+            if (
+                is_dir
+                and rule.dir_all_regex is not None
+                and rule.dir_all_regex.match(rel_posix)
+            ):
+                return True
             if rule.regex.match(rel_posix):
                 return True
             # If rule matched an ancestor directory (e.g. `build/out`), files inside are ignored.
@@ -336,6 +452,9 @@ class WorkspaceMerkle:
         self._init_schema()
         self.last_stats: SnapshotStats | None = None
         self.last_warnings: list[str] = []
+        self._active_tree_hash: str | None = None
+        self._active_tree_entries: dict[str, str] | None = None
+        self._active_tree_index: _BucketedTreeIndex | None = None
 
     def _init_schema(self) -> None:
         existing = {
@@ -380,9 +499,62 @@ class WorkspaceMerkle:
         self.close()
 
     def _load_ignore_matcher(self) -> IgnoreMatcher:
-        return IgnoreMatcher.from_file(
-            self.ignore_file, extra_patterns=self.extra_ignore_patterns
-        )
+        lines: list[str] = []
+        gitignore_file = self.workspace_root / ".gitignore"
+        if gitignore_file.is_file() and gitignore_file != self.ignore_file:
+            lines.extend(
+                gitignore_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            )
+        if self.ignore_file is not None and self.ignore_file.is_file():
+            lines.extend(
+                self.ignore_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            )
+        lines.extend(self.extra_ignore_patterns)
+        return IgnoreMatcher(lines)
+
+    def invalidate_tree_cache(self) -> None:
+        """Clear the in-memory cached HEAD tree mapping."""
+        self._active_tree_hash = None
+        self._active_tree_entries = None
+        self._active_tree_index = None
+
+    def _set_tree_cache(
+        self,
+        tree_hash: str,
+        entries: dict[str, str],
+        *,
+        index: _BucketedTreeIndex | None = None,
+    ) -> None:
+        """Store the active tree mapping (and optional incremental index) in memory."""
+        self._active_tree_hash = tree_hash
+        self._active_tree_entries = dict(entries) if index is None else index.entries
+        self._active_tree_index = index
+
+    def _get_head_tree_hash(self) -> str | None:
+        """Return HEAD's `post_tree_hash` from SQLite if recorded, else None."""
+        try:
+            row = self.conn.execute(
+                """
+                SELECT n.post_tree_hash
+                FROM meta m
+                JOIN nodes n ON n.node_id = CAST(m.value AS INTEGER)
+                WHERE m.key = 'head_node_id' AND m.value IS NOT NULL;
+                """
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None or not row[0]:
+            return None
+        return str(row[0])
+
+    @staticmethod
+    def _format_size_limit(limit_bytes: int) -> str:
+        """Format a byte threshold compactly (e.g. `10MB`, `512KB`, `64B`)."""
+        if limit_bytes >= 1024 * 1024 and limit_bytes % (1024 * 1024) == 0:
+            return f"{limit_bytes // (1024 * 1024)}MB"
+        if limit_bytes >= 1024 and limit_bytes % 1024 == 0:
+            return f"{limit_bytes // 1024}KB"
+        return f"{limit_bytes}B"
 
     @staticmethod
     def _read_file_bytes(path: Path) -> bytes:
@@ -432,7 +604,11 @@ class WorkspaceMerkle:
         return self._load_stat_cache_map()
 
     def _iter_tracked_disk_files(
-        self, matcher: IgnoreMatcher, warnings: list[str] | None = None
+        self,
+        matcher: IgnoreMatcher,
+        warnings: list[str] | None = None,
+        *,
+        verbose: bool = False,
     ) -> list[tuple[str, os.DirEntry[str]]]:
         """Walk `workspace_root` with `os.scandir` without following symlinks."""
         results: list[tuple[str, os.DirEntry[str]]] = []
@@ -447,7 +623,7 @@ class WorkspaceMerkle:
                     if entry.is_symlink():
                         if not matcher.is_ignored(rel_posix, is_dir=False):
                             skipped_count += 1
-                            if warnings is not None:
+                            if warnings is not None and verbose:
                                 warnings.append(f"Skipped symlink: {rel_posix}")
                         continue
 
@@ -465,18 +641,24 @@ class WorkspaceMerkle:
         self._last_symlink_skips = skipped_count
         return results
 
-    def snapshot_with_stats(self) -> SnapshotStats:
+    def snapshot_with_stats(self, *, verbose: bool = False) -> SnapshotStats:
         """Scan the workspace, update CAS + `stat_cache`, persist tree, and return stats."""
         t0 = time.perf_counter()
         matcher = self._load_ignore_matcher()
         cached_rows = self._load_stat_cache_map()
+        existing_objects = set(self.cas.list_objects())
         warnings: list[str] = []
 
         self._last_symlink_skips = 0
-        disk_entries = self._iter_tracked_disk_files(matcher, warnings=warnings)
-        skipped_files = self._last_symlink_skips
+        disk_entries = self._iter_tracked_disk_files(
+            matcher, warnings=warnings, verbose=verbose
+        )
+        symlink_skips = self._last_symlink_skips
+        skipped_files = symlink_skips
+        oversized_skips = 0
 
         entries: list[list[str]] = []
+        entries_map: dict[str, str] = {}
         seen_paths: set[str] = set()
         upserts: list[tuple[str, int, int, str]] = []
         cache_hits = 0
@@ -489,9 +671,11 @@ class WorkspaceMerkle:
 
             if size_bytes > self.max_file_size_bytes:
                 skipped_files += 1
-                warnings.append(
-                    f"Skipped oversized file ({size_bytes} > {self.max_file_size_bytes} bytes): {rel_posix}"
-                )
+                oversized_skips += 1
+                if verbose:
+                    warnings.append(
+                        f"Skipped oversized file ({size_bytes} > {self.max_file_size_bytes} bytes): {rel_posix}"
+                    )
                 continue
 
             seen_paths.add(rel_posix)
@@ -500,17 +684,28 @@ class WorkspaceMerkle:
                 cached is not None
                 and cached[0] == mtime_ns
                 and cached[1] == size_bytes
-                and self.cas.exists(cached[2])
+                and cached[2] in existing_objects
             ):
                 blob_sha256 = cached[2]
                 cache_hits += 1
             else:
                 data = self._read_file_bytes(Path(entry.path))
                 blob_sha256 = self.cas.put_bytes(data)
+                existing_objects.add(blob_sha256)
                 upserts.append((rel_posix, mtime_ns, size_bytes, blob_sha256))
                 cache_misses += 1
 
             entries.append([rel_posix, blob_sha256])
+            entries_map[rel_posix] = blob_sha256
+
+        if not verbose:
+            if symlink_skips > 0:
+                warnings.append(f"Skipped {symlink_skips} symlink(s)")
+            if oversized_skips > 0:
+                limit_label = self._format_size_limit(self.max_file_size_bytes)
+                warnings.append(
+                    f"Skipped {oversized_skips} oversized file(s) (>{limit_label})"
+                )
 
         entries.sort(key=lambda item: item[0])
         entries_json = json.dumps(entries, separators=(",", ":"))
@@ -543,6 +738,7 @@ class WorkspaceMerkle:
                 (tree_hash, entries_json, time.time()),
             )
 
+        self._set_tree_cache(tree_hash, entries_map)
         duration_ms = int(round((time.perf_counter() - t0) * 1000))
         stats = SnapshotStats(
             tree_hash=tree_hash,
@@ -557,20 +753,266 @@ class WorkspaceMerkle:
         self.last_warnings = list(warnings)
         return stats
 
+    def snapshot_paths(
+        self,
+        paths: Iterable[str],
+        *,
+        base_tree_hash: str | None = None,
+        allow_empty_base: bool = False,
+    ) -> str:
+        """Incrementally stat/hash only *paths* against the cached HEAD tree and persist."""
+        base_hash = (
+            base_tree_hash
+            if base_tree_hash is not None
+            else (self._get_head_tree_hash() or self._active_tree_hash)
+        )
+        if base_hash is None:
+            if not allow_empty_base:
+                return self.snapshot()
+            base_entries: dict[str, str] = {}
+        elif self._active_tree_hash == base_hash and self._active_tree_entries is not None:
+            base_entries = self._active_tree_entries
+        else:
+            base_entries = self.get_tree_entries(base_hash)
+
+        normalized_paths: list[str] = []
+        seen_targets: set[str] = set()
+        for raw in paths:
+            norm = raw.replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if norm not in seen_targets:
+                seen_targets.add(norm)
+                normalized_paths.append(norm)
+
+        if not normalized_paths:
+            if base_hash is not None:
+                if self._active_tree_hash != base_hash:
+                    self._set_tree_cache(base_hash, base_entries)
+                return base_hash
+            entries_json = "[]"
+            tree_hash = hashlib.sha256(entries_json.encode("utf-8")).hexdigest()
+            with sqlite_tx(self.conn):
+                self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO trees (tree_hash, entries_json, created_at)
+                    VALUES (?, ?, ?);
+                    """,
+                    (tree_hash, entries_json, time.time()),
+                )
+            self._set_tree_cache(tree_hash, {})
+            return tree_hash
+
+        matcher = self._load_ignore_matcher()
+        stat_upserts: list[tuple[str, int, int, str]] = []
+        stat_deletes: list[tuple[str,]] = []
+        delta_upserts: list[list[str]] = []
+        delta_deletes: list[str] = []
+        tree_changed = base_hash is None
+
+        for rel_posix in normalized_paths:
+            disk_path = self._resolve_workspace_relpath(rel_posix)
+            old_sha = base_entries.get(rel_posix)
+
+            if matcher.is_ignored(rel_posix, is_dir=False):
+                if old_sha is not None:
+                    delta_deletes.append(rel_posix)
+                    tree_changed = True
+                stat_deletes.append((rel_posix,))
+                continue
+
+            try:
+                st = os.lstat(disk_path)
+            except FileNotFoundError:
+                if old_sha is not None:
+                    delta_deletes.append(rel_posix)
+                    tree_changed = True
+                stat_deletes.append((rel_posix,))
+                continue
+
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                if old_sha is not None:
+                    delta_deletes.append(rel_posix)
+                    tree_changed = True
+                stat_deletes.append((rel_posix,))
+                continue
+
+            size_bytes = int(st.st_size)
+            mtime_ns = int(st.st_mtime_ns)
+            if size_bytes > self.max_file_size_bytes:
+                if old_sha is not None:
+                    delta_deletes.append(rel_posix)
+                    tree_changed = True
+                stat_deletes.append((rel_posix,))
+                continue
+
+            cached_row = self.conn.execute(
+                "SELECT mtime_ns, size_bytes, blob_sha256 FROM stat_cache WHERE rel_path = ?;",
+                (rel_posix,),
+            ).fetchone()
+            if (
+                cached_row is not None
+                and int(cached_row[0]) == mtime_ns
+                and int(cached_row[1]) == size_bytes
+            ):
+                blob_sha256 = str(cached_row[2])
+            else:
+                data = self._read_file_bytes(disk_path)
+                blob_sha256 = self.cas.put_bytes(data)
+                stat_upserts.append((rel_posix, mtime_ns, size_bytes, blob_sha256))
+
+            if old_sha != blob_sha256:
+                delta_upserts.append([rel_posix, blob_sha256])
+                tree_changed = True
+
+        if not tree_changed and base_hash is not None:
+            if stat_upserts or stat_deletes:
+                with sqlite_tx(self.conn):
+                    if stat_upserts:
+                        self.conn.executemany(
+                            """
+                            INSERT OR REPLACE INTO stat_cache
+                                (rel_path, mtime_ns, size_bytes, blob_sha256)
+                            VALUES (?, ?, ?, ?);
+                            """,
+                            stat_upserts,
+                        )
+                    if stat_deletes:
+                        self.conn.executemany(
+                            "DELETE FROM stat_cache WHERE rel_path = ?;",
+                            stat_deletes,
+                        )
+            if self._active_tree_hash != base_hash:
+                self._set_tree_cache(base_hash, base_entries)
+            return base_hash
+
+        if base_hash is not None and len(base_entries) > 2048:
+            if self._active_tree_hash == base_hash and self._active_tree_index is not None:
+                index = self._active_tree_index
+            else:
+                index = _BucketedTreeIndex(base_entries)
+            for del_path in delta_deletes:
+                index.delete(del_path)
+            for up_path, up_sha in delta_upserts:
+                index.upsert(up_path, up_sha)
+            tree_hash = index.compute_hash()
+            stored_json = json.dumps(
+                {
+                    "base": base_hash,
+                    "upserts": delta_upserts,
+                    "deletes": delta_deletes,
+                },
+                separators=(",", ":"),
+            )
+            with sqlite_tx(self.conn):
+                if stat_upserts:
+                    self.conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO stat_cache
+                            (rel_path, mtime_ns, size_bytes, blob_sha256)
+                        VALUES (?, ?, ?, ?);
+                        """,
+                        stat_upserts,
+                    )
+                if stat_deletes:
+                    self.conn.executemany(
+                        "DELETE FROM stat_cache WHERE rel_path = ?;",
+                        stat_deletes,
+                    )
+                self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO trees (tree_hash, entries_json, created_at)
+                    VALUES (?, ?, ?);
+                    """,
+                    (tree_hash, stored_json, time.time()),
+                )
+            self._set_tree_cache(tree_hash, index.entries, index=index)
+            return tree_hash
+
+        entries = dict(base_entries)
+        for del_path in delta_deletes:
+            entries.pop(del_path, None)
+        for up_path, up_sha in delta_upserts:
+            entries[up_path] = up_sha
+
+        entries_json = json.dumps(sorted(entries.items()), separators=(",", ":"))
+        tree_hash = hashlib.sha256(entries_json.encode("utf-8")).hexdigest()
+
+        with sqlite_tx(self.conn):
+            if stat_upserts:
+                self.conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO stat_cache
+                        (rel_path, mtime_ns, size_bytes, blob_sha256)
+                    VALUES (?, ?, ?, ?);
+                    """,
+                    stat_upserts,
+                )
+            if stat_deletes:
+                self.conn.executemany(
+                    "DELETE FROM stat_cache WHERE rel_path = ?;",
+                    stat_deletes,
+                )
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO trees (tree_hash, entries_json, created_at)
+                VALUES (?, ?, ?);
+                """,
+                (tree_hash, entries_json, time.time()),
+            )
+
+        self._set_tree_cache(tree_hash, entries)
+        return tree_hash
+
     def snapshot(self) -> str:
         """Capture a deterministic Merkle snapshot of the workspace and return `tree_hash`."""
         return self.snapshot_with_stats().tree_hash
 
     def get_tree_entries(self, tree_hash: str) -> dict[str, str]:
         """Return `{rel_path_posix: blob_sha256}` for *tree_hash*."""
-        row = self.conn.execute(
-            "SELECT entries_json FROM trees WHERE tree_hash = ?;",
-            (tree_hash,),
-        ).fetchone()
-        if row is None:
-            raise TreeNotFoundError(f"Tree hash not found: {tree_hash}")
-        raw_entries = json.loads(row[0])
-        return {str(path): str(sha) for path, sha in raw_entries}
+        if self._active_tree_hash == tree_hash and self._active_tree_entries is not None:
+            return dict(self._active_tree_entries)
+
+        chain: list[dict[str, Any]] = []
+        cursor_hash = tree_hash
+        visited: set[str] = set()
+        entries: dict[str, str] | None = None
+
+        while True:
+            if (
+                self._active_tree_hash == cursor_hash
+                and self._active_tree_entries is not None
+            ):
+                entries = dict(self._active_tree_entries)
+                break
+            if cursor_hash in visited:
+                raise TreeNotFoundError(f"Cyclic tree delta chain at: {cursor_hash}")
+            visited.add(cursor_hash)
+
+            row = self.conn.execute(
+                "SELECT entries_json FROM trees WHERE tree_hash = ?;",
+                (cursor_hash,),
+            ).fetchone()
+            if row is None:
+                raise TreeNotFoundError(f"Tree hash not found: {cursor_hash}")
+            raw_entries = json.loads(row[0])
+            if isinstance(raw_entries, list):
+                entries = {str(path): str(sha) for path, sha in raw_entries}
+                break
+            if isinstance(raw_entries, dict) and "base" in raw_entries:
+                chain.append(raw_entries)
+                cursor_hash = str(raw_entries["base"])
+                continue
+            raise TreeNotFoundError(f"Invalid tree encoding for: {cursor_hash}")
+
+        for delta in reversed(chain):
+            for del_path in delta.get("deletes", ()):
+                entries.pop(str(del_path), None)
+            for up_path, up_sha in delta.get("upserts", ()):
+                entries[str(up_path)] = str(up_sha)
+
+        self._set_tree_cache(tree_hash, entries)
+        return dict(entries)
 
     def _prune_empty_dirs(self, candidate_dirs: set[Path]) -> None:
         """Safely prune empty parent directories deepest-first."""
@@ -675,6 +1117,7 @@ class WorkspaceMerkle:
                     upserts,
                 )
 
+        self._set_tree_cache(tree_hash, target_entries)
         return {
             "tree_hash": tree_hash,
             "written": written_paths,
@@ -816,6 +1259,7 @@ class WorkspaceMerkle:
                     upserts,
                 )
 
+        self._set_tree_cache(tree_hash, target_entries)
         return {
             "tree_hash": tree_hash,
             "written": written_paths,

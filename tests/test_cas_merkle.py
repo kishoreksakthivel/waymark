@@ -176,7 +176,7 @@ class TestWorkspaceMerkle(unittest.TestCase):
         )
         self._write("assets/huge.bin", b"X" * 128)
 
-        stats = small_merkle.snapshot_with_stats()
+        stats = small_merkle.snapshot_with_stats(verbose=True)
         entries = small_merkle.get_tree_entries(stats.tree_hash)
 
         self.assertEqual(sorted(entries.keys()), [".waymarkignore", "src/app.py"])
@@ -185,6 +185,60 @@ class TestWorkspaceMerkle(unittest.TestCase):
         self.assertIn("assets/huge.bin", stats.warnings[0])
         self.assertEqual(small_merkle.max_file_size_bytes, 64)
         self.assertEqual(self.merkle.max_file_size_bytes, DEFAULT_MAX_FILE_SIZE_BYTES)
+
+        summary_stats = small_merkle.snapshot_with_stats()
+        self.assertEqual(summary_stats.skipped_files, 1)
+        self.assertEqual(summary_stats.warnings, ["Skipped 1 oversized file(s) (>64B)"])
+
+    def test_gitignore_loaded_and_globstar_prunes_dir_before_scandir(self) -> None:
+        self._write(".gitignore", "build/**\n*.jar\n")
+        self._write("build/out/artifact.txt", "ignored artifact")
+        self._write("lib/dep.jar", b"jarbytes")
+        self._write("src/main.py", "print('ok')\n")
+
+        with mock.patch("waymark.merkle.os.scandir", wraps=os.scandir) as spy_scandir:
+            tree_hash = self.merkle.snapshot()
+
+        entries = self.merkle.get_tree_entries(tree_hash)
+        self.assertEqual(sorted(entries.keys()), [".gitignore", "src/main.py"])
+        scanned_dirs = {Path(call.args[0]).name for call in spy_scandir.call_args_list}
+        self.assertNotIn("build", scanned_dirs)
+        self.assertNotIn("out", scanned_dirs)
+
+    def test_snapshot_paths_incremental_matches_full_snapshot_and_avoids_scandir(self) -> None:
+        self._write("keep.txt", "unchanged\n")
+        self._write("edit.txt", "v1\n")
+        base_hash = self.merkle.snapshot()
+
+        self._write("edit.txt", "v2\n")
+        self._write("added.txt", "new\n")
+        with (
+            mock.patch(
+                "waymark.merkle.os.scandir",
+                side_effect=AssertionError("snapshot_paths must not scan workspace"),
+            ),
+            mock.patch.object(
+                ContentAddressableStore,
+                "exists",
+                side_effect=AssertionError("snapshot_paths must not probe cas.exists()"),
+            ),
+        ):
+            inc_hash = self.merkle.snapshot_paths(["edit.txt", "added.txt"])
+
+        full_hash = self.merkle.snapshot()
+        self.assertEqual(inc_hash, full_hash)
+        self.assertNotEqual(inc_hash, base_hash)
+        self.assertEqual(
+            sorted(self.merkle.get_tree_entries(inc_hash).keys()),
+            ["added.txt", "edit.txt", "keep.txt"],
+        )
+
+        # Restoring base_hash refreshes the in-memory cache cleanly.
+        self.merkle.restore_tree(base_hash)
+        self.assertEqual(
+            sorted(self.merkle.get_tree_entries(base_hash).keys()),
+            ["edit.txt", "keep.txt"],
+        )
 
     def test_stat_cache_fast_path_and_purge_and_missing_blob_repair(self) -> None:
         self._write("a.txt", "alpha\n")
@@ -335,6 +389,50 @@ class TestWorkspaceMerkle(unittest.TestCase):
         self.assertIn("+fresh file", diff["diffs"]["added.txt"])
         self.assertIn("-old line", diff["diffs"]["removed.txt"])
         self.assertNotIn("image.bin", diff["diffs"])
+
+    def test_bucketed_index_delta_tree_canonical_hash_large_workspace(self) -> None:
+        # Build a >2048-entry base tree directly to exercise delta tree storage & bucketed SHA-256.
+        base_entries = {
+            f"pkg_{i // 100:02d}/file_{i:04d}.py": ("a" * 64) for i in range(2200)
+        }
+        edit_path = self._write("pkg_05/file_0550.py", b"before\n")
+        base_entries["pkg_05/file_0550.py"] = self.merkle.cas.put_bytes(b"before\n")
+        base_json = json.dumps(sorted(base_entries.items()), separators=(",", ":"))
+        base_hash = hashlib.sha256(base_json.encode("utf-8")).hexdigest()
+        with self.merkle.conn:
+            self.merkle.conn.execute(
+                "INSERT OR IGNORE INTO trees (tree_hash, entries_json, created_at) VALUES (?, ?, 0.0);",
+                (base_hash, base_json),
+            )
+
+        edit_path.write_bytes(b"after\n")
+        new_path = self._write("pkg_05/unicode_café_new.py", b"new\n")
+        new_hash = self.merkle.snapshot_paths(
+            ["pkg_05/file_0550.py", "pkg_05/unicode_café_new.py"],
+            base_tree_hash=base_hash,
+        )
+
+        # Verify delta row is compact JSON dict and reconstructs to exact canonical hash.
+        stored_raw = json.loads(
+            self.merkle.conn.execute(
+                "SELECT entries_json FROM trees WHERE tree_hash = ?;", (new_hash,)
+            ).fetchone()[0]
+        )
+        self.assertIsInstance(stored_raw, dict)
+        self.assertEqual(stored_raw["base"], base_hash)
+
+        self.merkle.invalidate_tree_cache()
+        reconstructed = self.merkle.get_tree_entries(new_hash)
+        expected_entries = dict(base_entries)
+        expected_entries["pkg_05/file_0550.py"] = hashlib.sha256(b"after\n").hexdigest()
+        expected_entries["pkg_05/unicode_café_new.py"] = hashlib.sha256(b"new\n").hexdigest()
+        self.assertEqual(reconstructed, expected_entries)
+
+        expected_hash = hashlib.sha256(
+            json.dumps(sorted(expected_entries.items()), separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(new_hash, expected_hash)
+        self.assertTrue(new_path.is_file())
 
 
 if __name__ == "__main__":

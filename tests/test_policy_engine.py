@@ -282,6 +282,64 @@ class TestCapabilityPolicyAndEngine(unittest.TestCase):
         self.assertEqual(t_res["exit_code"], 124)
         self.assertTrue((self.workspace / "partial.txt").is_file())
 
+    def test_default_waymarkignore_and_scoped_patch_read_ergonomics(self) -> None:
+        ignore_text = (self.workspace / ".waymarkignore").read_text(encoding="utf-8")
+        for pat in (
+            "build/",
+            ".gradle/",
+            "dist/",
+            "out/",
+            "target/",
+            ".idea/",
+            "*.jar",
+            "*.zip",
+            "*.tar",
+            "*.tar.gz",
+        ):
+            self.assertIn(pat, ignore_text)
+
+        # fs_read skips full workspace snapshots and suggests matching subdirectory files
+        sub_file = self.workspace / "einvoice" / "src" / "app.py"
+        sub_file.parent.mkdir(parents=True, exist_ok=True)
+        sub_file.write_bytes(b"alpha = 1\r\nbeta = 2\r\ngamma = 3\r\n")
+
+        with mock.patch.object(
+            self.engine.merkle,
+            "snapshot",
+            side_effect=AssertionError("fs_read must not trigger a full workspace snapshot"),
+        ):
+            miss_read = self.engine.fs_read("src/app.py")
+            self.assertFalse(miss_read["ok"])
+            self.assertIn("Did you mean einvoice/src/app.py?", miss_read["error"])
+
+            ok_read = self.engine.fs_read("einvoice/src/app.py")
+            self.assertTrue(ok_read["ok"])
+
+        # fs_patch pre-validates before snapshotting, handles CRLF fallback, and shows closest lines on miss
+        with mock.patch.object(
+            self.engine.merkle,
+            "snapshot",
+            side_effect=AssertionError("fs_patch must not trigger a full workspace snapshot"),
+        ):
+            miss_patch = self.engine.fs_patch("einvoice/src/app.py", "beta = 999", "beta = 20")
+            self.assertFalse(miss_patch["ok"])
+            self.assertIn("Search text not found in einvoice/src/app.py", miss_patch["error"])
+            self.assertIn("Closest match:", miss_patch["error"])
+            self.assertIn("2: beta = 2", miss_patch["error"])
+
+            # Search with LF against a CRLF file succeeds and preserves CRLF endings on disk
+            crlf_patch = self.engine.fs_patch(
+                "einvoice/src/app.py",
+                "alpha = 1\nbeta = 2",
+                "alpha = 10\nbeta = 20",
+            )
+            self.assertTrue(crlf_patch["ok"])
+            self.assertEqual(crlf_patch["replacements"], 1)
+            self.assertEqual(
+                sub_file.read_bytes(),
+                b"alpha = 10\r\nbeta = 20\r\ngamma = 3\r\n",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

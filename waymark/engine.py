@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from waymark.cas import atomic_write_bytes, safe_unlink
 from waymark.config import WaymarkConfig
 from waymark.dag import ExecutionDAG
 from waymark.merkle import (
+    _HARD_IGNORED_NAMES,
     DEFAULT_MAX_FILE_SIZE_BYTES,
     WorkspaceMerkle,
     format_tree_diff,
@@ -36,8 +38,17 @@ DEFAULT_WAYMARKIGNORE = "\n".join(
         "*.py[cod]",
         "node_modules/",
         "target/",
+        "build/",
+        ".gradle/",
+        "dist/",
+        "out/",
+        ".idea/",
         ".venv/",
         "venv/",
+        "*.jar",
+        "*.zip",
+        "*.tar",
+        "*.tar.gz",
         ".DS_Store",
         "Thumbs.db",
         "",
@@ -384,6 +395,217 @@ class WaymarkEngine:
         effective = policy_limit if policy_limit is not None else cfg.output_spool_chars
         return effective, cfg
 
+    def _current_head_tree_hash(self) -> str | None:
+        """Return the active HEAD node's `post_tree_hash`, or None if uninitialized."""
+        head_node = self.dag.get_head_node()
+        if head_node is None:
+            return None
+        tree_hash = head_node.get("post_tree_hash")
+        return str(tree_hash) if tree_hash else None
+
+    def _ensure_pre_tree_hash(self) -> str:
+        """Return HEAD's `post_tree_hash`, falling back to a snapshot only when HEAD is unset."""
+        head_tree = self._current_head_tree_hash()
+        if head_tree is not None:
+            return head_tree
+        return self.merkle.snapshot()
+
+    def _find_subpath_suggestions(
+        self, rel_posix: str, *, limit: int = 3
+    ) -> list[str]:
+        """Check immediate subdirectories for a matching relative file suffix."""
+        suggestions: list[str] = []
+        clean_rel = rel_posix.lstrip("/")
+        if not clean_rel:
+            return suggestions
+        try:
+            with os.scandir(self.workspace_root) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return suggestions
+
+        for entry in entries:
+            if entry.name in _HARD_IGNORED_NAMES or entry.is_symlink():
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            candidate_path = Path(entry.path) / clean_rel
+            if not candidate_path.is_file():
+                continue
+            candidate_rel = f"{entry.name}/{clean_rel}"
+            try:
+                self.policy.check_read(candidate_rel)
+            except PolicyViolationError:
+                continue
+            suggestions.append(candidate_rel)
+            if len(suggestions) >= limit:
+                break
+        return suggestions
+
+    @staticmethod
+    def _closest_patch_match_snippet(
+        original: str, search: str, *, max_lines: int = 12
+    ) -> str | None:
+        """Return a numbered closest-matching line window when `fs_patch` search fails."""
+        orig_lines = original.replace("\r\n", "\n").splitlines()
+        search_lines = search.replace("\r\n", "\n").splitlines()
+        if not orig_lines or not search_lines:
+            return None
+
+        anchor = next((ln.strip() for ln in search_lines if ln.strip()), search_lines[0].strip())
+        matcher = difflib.SequenceMatcher(None, anchor, "")
+        scored: list[tuple[float, int]] = []
+        for idx, line in enumerate(orig_lines):
+            matcher.set_seq2(line.strip())
+            scored.append((matcher.quick_ratio(), idx))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        best_idx = scored[0][1]
+
+        if len(search_lines) > 1 and len(scored) > 1:
+            search_block = "\n".join(ln.strip() for ln in search_lines[:8])
+            block_matcher = difflib.SequenceMatcher(None, search_block, "")
+            best_block_score = -1.0
+            win_len = min(len(search_lines), 8)
+            for _, cand_idx in scored[:10]:
+                cand_block = "\n".join(
+                    ln.strip() for ln in orig_lines[cand_idx : cand_idx + win_len]
+                )
+                block_matcher.set_seq2(cand_block)
+                ratio = block_matcher.ratio()
+                if ratio > best_block_score:
+                    best_block_score = ratio
+                    best_idx = cand_idx
+
+        start = max(0, best_idx - 2)
+        end = min(len(orig_lines), best_idx + max(len(search_lines), 1) + 2)
+        if end - start > max_lines:
+            end = start + max_lines
+
+        return "\n".join(f"{ln_idx + 1}: {orig_lines[ln_idx]}" for ln_idx in range(start, end))
+
+    @staticmethod
+    def _decode_text_lines_for_diff(data: bytes | None) -> list[str] | None:
+        """Decode raw bytes into lines for unified diff, returning None if binary."""
+        if data is None:
+            return []
+        if b"\x00" in data:
+            return None
+        try:
+            return data.decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            return None
+
+    def _compute_single_file_delta(
+        self,
+        *,
+        rel_posix: str,
+        pre_tree_hash: str,
+        post_tree_hash: str,
+        pre_bytes: bytes | None,
+        post_bytes: bytes | None,
+        effective_spool_chars: int,
+        config: WaymarkConfig,
+    ) -> tuple[str | None, str | None, int, int]:
+        """Compute spooled compact unified delta directly for a single changed file."""
+        if pre_tree_hash == post_tree_hash:
+            return None, None, 0, 0
+
+        added = 1 if pre_bytes is None and post_bytes is not None else 0
+        removed = 1 if pre_bytes is not None and post_bytes is None else 0
+        modified = 1 if pre_bytes is not None and post_bytes is not None else 0
+        header = f"[waymark:workspace_delta added={added} modified={modified} removed={removed}]"
+
+        lines_a = self._decode_text_lines_for_diff(pre_bytes)
+        lines_b = self._decode_text_lines_for_diff(post_bytes)
+        if lines_a is None or lines_b is None:
+            raw_delta = f"{header}\nBinary: {rel_posix}"
+        else:
+            fromfile = "/dev/null" if pre_bytes is None else f"a/{rel_posix}"
+            tofile = "/dev/null" if post_bytes is None else f"b/{rel_posix}"
+            patch = "\n".join(
+                difflib.unified_diff(
+                    lines_a,
+                    lines_b,
+                    fromfile=fromfile,
+                    tofile=tofile,
+                    n=1,
+                    lineterm="",
+                )
+            )
+            raw_delta = f"{header}\n{patch}" if patch else header
+
+        spool_res = spool_output(
+            raw_delta,
+            self.merkle.cas,
+            effective_spool_chars=effective_spool_chars,
+            exit_code=0,
+            config=config,
+        )
+        return (
+            spool_res.text,
+            spool_res.blob_hash,
+            spool_res.raw_chars,
+            spool_res.emitted_chars,
+        )
+
+    def _finalize_single_file_mutation(
+        self,
+        *,
+        tool_name: str,
+        args_json: str,
+        args_hash: str,
+        rel_posix: str,
+        pre_tree_hash: str,
+        post_tree_hash: str,
+        pre_bytes: bytes | None,
+        post_bytes: bytes | None,
+        payload: dict[str, Any],
+        effective_spool_chars: int,
+        config: WaymarkConfig,
+        started_at: float,
+    ) -> dict[str, Any]:
+        """Attach compact single-file delta (spooled if large) and commit DAG + ledger."""
+        delta_text, delta_blob_hash, d_raw, d_emit = self._compute_single_file_delta(
+            rel_posix=rel_posix,
+            pre_tree_hash=pre_tree_hash,
+            post_tree_hash=post_tree_hash,
+            pre_bytes=pre_bytes,
+            post_bytes=post_bytes,
+            effective_spool_chars=effective_spool_chars,
+            config=config,
+        )
+        mech = "passthrough"
+        raw_chars: int | None = None
+        emitted_chars: int | None = None
+        if delta_text is not None:
+            payload["workspace_delta"] = delta_text
+            if delta_blob_hash is not None:
+                payload["delta_blob_hash"] = delta_blob_hash
+                payload["raw_chars"] = d_raw
+                payload["emitted_chars"] = d_emit
+                mech = "cas_spool"
+            else:
+                mech = "merkle_diff"
+            raw_chars = d_raw
+            emitted_chars = d_emit
+
+        return self._record_result(
+            tool_name=tool_name,
+            args_json=args_json,
+            args_hash=args_hash,
+            pre_tree_hash=pre_tree_hash,
+            post_tree_hash=post_tree_hash,
+            output_payload=payload,
+            exit_code=0,
+            effect_kind="direct_write",
+            is_deterministic=True,
+            started_at=started_at,
+            ledger_mechanism=mech,
+            ledger_raw_chars=raw_chars,
+            ledger_emitted_chars=emitted_chars,
+        )
+
     def _compute_workspace_delta(
         self,
         *,
@@ -462,7 +684,7 @@ class WaymarkEngine:
             ledger_emitted_chars=emitted_chars,
         )
 
-    def init(self, force: bool = False) -> dict[str, Any]:
+    def init(self, force: bool = False, *, verbose: bool = False) -> dict[str, Any]:
         """Initialize `.waymark/`, default `policy.json`, `.waymarkignore`, and root node."""
         self.waymark_dir.mkdir(parents=True, exist_ok=True)
         policy_path = CapabilityPolicy.write_default_policy(
@@ -488,7 +710,7 @@ class WaymarkEngine:
             }
 
         t0 = time.perf_counter()
-        stats = self.merkle.snapshot_with_stats()
+        stats = self.merkle.snapshot_with_stats(verbose=verbose)
         duration_ms = int(round((time.perf_counter() - t0) * 1000))
         args_json, args_hash = canonicalize_args({"action": "init", "force": force})
         output_payload = {
@@ -535,10 +757,12 @@ class WaymarkEngine:
             "ignore_path": str(ignore_path),
         }
 
-    def checkpoint(self, label: str = "checkpoint") -> dict[str, Any]:
+    def checkpoint(
+        self, label: str = "checkpoint", *, verbose: bool = False
+    ) -> dict[str, Any]:
         """Record an explicit labeled snapshot node in the execution DAG."""
         t0 = time.perf_counter()
-        stats = self.merkle.snapshot_with_stats()
+        stats = self.merkle.snapshot_with_stats(verbose=verbose)
         duration_ms = int(round((time.perf_counter() - t0) * 1000))
         args_json, args_hash = canonicalize_args({"label": label})
         output_payload = {
@@ -925,26 +1149,23 @@ class WaymarkEngine:
         args_json, args_hash = canonicalize_args(
             {"end_line": end_line, "path": rel_posix, "start_line": start_line}
         )
-        pre_tree_hash = self.merkle.snapshot()
         effective_spool_chars, cfg = self._effective_spool_chars(
             tool_name="fs_read", path=rel_posix
         )
 
-        replayed = self._try_replay(
-            tool_name="fs_read",
-            args_json=args_json,
-            args_hash=args_hash,
-            pre_tree_hash=pre_tree_hash,
-            effect_kind="read",
-            expand=expand,
-            config=cfg,
-        )
-        if replayed is not None:
-            return replayed
-
         t0 = time.perf_counter()
         if not resolved_path.is_file():
+            head_tree = self._current_head_tree_hash()
+            pre_tree_hash = (
+                head_tree
+                if head_tree is not None
+                else self.merkle.snapshot_paths([], allow_empty_base=True)
+            )
             err_msg = f"File not found: {rel_posix}"
+            suggestions = self._find_subpath_suggestions(rel_posix)
+            if suggestions:
+                hint = suggestions[0] if len(suggestions) == 1 else ", ".join(suggestions)
+                err_msg = f"{err_msg}. Did you mean {hint}?"
             payload = {
                 "ok": False,
                 "exit_code": 1,
@@ -966,6 +1187,25 @@ class WaymarkEngine:
                 ledger_raw_chars=len(err_msg),
                 ledger_emitted_chars=len(err_msg),
             )
+
+        head_tree = self._current_head_tree_hash()
+        pre_tree_hash = self.merkle.snapshot_paths(
+            [rel_posix],
+            base_tree_hash=head_tree,
+            allow_empty_base=(head_tree is None),
+        )
+
+        replayed = self._try_replay(
+            tool_name="fs_read",
+            args_json=args_json,
+            args_hash=args_hash,
+            pre_tree_hash=pre_tree_hash,
+            effect_kind="read",
+            expand=expand,
+            config=cfg,
+        )
+        if replayed is not None:
+            return replayed
 
         try:
             raw_bytes = resolved_path.read_bytes()
@@ -1068,25 +1308,13 @@ class WaymarkEngine:
         args_json, args_hash = canonicalize_args(
             {"content": content, "path": rel_posix}
         )
-        pre_tree_hash = self.merkle.snapshot()
         effective_spool_chars, cfg = self._effective_spool_chars(
             tool_name="fs_write", path=rel_posix
         )
 
-        replayed = self._try_replay(
-            tool_name="fs_write",
-            args_json=args_json,
-            args_hash=args_hash,
-            pre_tree_hash=pre_tree_hash,
-            effect_kind="direct_write",
-            expand=expand,
-            config=cfg,
-        )
-        if replayed is not None:
-            return replayed
-
         t0 = time.perf_counter()
         if resolved_path.is_dir():
+            pre_tree_hash = self._ensure_pre_tree_hash()
             payload = {
                 "ok": False,
                 "exit_code": 1,
@@ -1106,21 +1334,43 @@ class WaymarkEngine:
                 started_at=t0,
             )
 
+        pre_tree_hash = self._ensure_pre_tree_hash()
+        replayed = self._try_replay(
+            tool_name="fs_write",
+            args_json=args_json,
+            args_hash=args_hash,
+            pre_tree_hash=pre_tree_hash,
+            effect_kind="direct_write",
+            expand=expand,
+            config=cfg,
+        )
+        if replayed is not None:
+            return replayed
+
+        pre_bytes: bytes | None = None
+        if resolved_path.is_file():
+            pre_bytes = resolved_path.read_bytes()
+
         data = content.encode("utf-8")
         atomic_write_bytes(resolved_path, data)
-        post_tree_hash = self.merkle.snapshot()
+        post_tree_hash = self.merkle.snapshot_paths(
+            [rel_posix], base_tree_hash=pre_tree_hash
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "exit_code": 0,
             "path": rel_posix,
             "bytes_written": len(data),
         }
-        return self._finalize_write_mutation(
+        return self._finalize_single_file_mutation(
             tool_name="fs_write",
             args_json=args_json,
             args_hash=args_hash,
+            rel_posix=rel_posix,
             pre_tree_hash=pre_tree_hash,
             post_tree_hash=post_tree_hash,
+            pre_bytes=pre_bytes,
+            post_bytes=data,
             payload=payload,
             effective_spool_chars=effective_spool_chars,
             config=cfg,
@@ -1135,25 +1385,13 @@ class WaymarkEngine:
         args_json, args_hash = canonicalize_args(
             {"path": rel_posix, "replace": replace, "search": search}
         )
-        pre_tree_hash = self.merkle.snapshot()
         effective_spool_chars, cfg = self._effective_spool_chars(
             tool_name="fs_patch", path=rel_posix
         )
 
-        replayed = self._try_replay(
-            tool_name="fs_patch",
-            args_json=args_json,
-            args_hash=args_hash,
-            pre_tree_hash=pre_tree_hash,
-            effect_kind="direct_write",
-            expand=expand,
-            config=cfg,
-        )
-        if replayed is not None:
-            return replayed
-
         t0 = time.perf_counter()
         if not search:
+            pre_tree_hash = self._ensure_pre_tree_hash()
             payload = {
                 "ok": False,
                 "exit_code": 1,
@@ -1175,12 +1413,18 @@ class WaymarkEngine:
             )
 
         if not resolved_path.is_file():
+            pre_tree_hash = self._ensure_pre_tree_hash()
+            err_msg = f"File not found: {rel_posix}"
+            suggestions = self._find_subpath_suggestions(rel_posix)
+            if suggestions:
+                hint = suggestions[0] if len(suggestions) == 1 else ", ".join(suggestions)
+                err_msg = f"{err_msg}. Did you mean {hint}?"
             payload = {
                 "ok": False,
                 "exit_code": 1,
                 "path": rel_posix,
                 "replacements": 0,
-                "error": f"File not found: {rel_posix}",
+                "error": err_msg,
             }
             return self._record_result(
                 tool_name="fs_patch",
@@ -1196,8 +1440,12 @@ class WaymarkEngine:
             )
 
         try:
-            original = resolved_path.read_bytes().decode("utf-8")
+            raw_bytes = resolved_path.read_bytes()
+            if b"\x00" in raw_bytes:
+                raise UnicodeDecodeError("utf-8", raw_bytes, 0, 1, "NUL byte present")
+            original = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
+            pre_tree_hash = self._ensure_pre_tree_hash()
             payload = {
                 "ok": False,
                 "exit_code": 1,
@@ -1219,59 +1467,50 @@ class WaymarkEngine:
             )
 
         occurrences = original.count(search)
-        if occurrences == 0:
-            payload = {
-                "ok": False,
-                "exit_code": 1,
-                "path": rel_posix,
-                "replacements": 0,
-                "error": f"Search text not found in {rel_posix}",
-            }
-            return self._record_result(
-                tool_name="fs_patch",
-                args_json=args_json,
-                args_hash=args_hash,
-                pre_tree_hash=pre_tree_hash,
-                post_tree_hash=pre_tree_hash,
-                output_payload=payload,
-                exit_code=1,
-                effect_kind="direct_write",
-                is_deterministic=True,
-                started_at=t0,
-            )
+        if occurrences > 0:
+            updated = original.replace(search, replace)
+        else:
+            orig_norm = original.replace("\r\n", "\n")
+            search_norm = search.replace("\r\n", "\n")
+            occurrences = orig_norm.count(search_norm)
+            if occurrences > 0:
+                crlf_count = original.count("\r\n")
+                lf_only_count = original.count("\n") - crlf_count
+                replace_norm = replace.replace("\r\n", "\n")
+                updated_norm = orig_norm.replace(search_norm, replace_norm)
+                if crlf_count > 0 and crlf_count >= lf_only_count:
+                    updated = updated_norm.replace("\n", "\r\n")
+                else:
+                    updated = updated_norm
+            else:
+                pre_tree_hash = self._ensure_pre_tree_hash()
+                snippet = self._closest_patch_match_snippet(original, search)
+                err_msg = f"Search text not found in {rel_posix}"
+                if snippet:
+                    err_msg = f"{err_msg}\nClosest match:\n{snippet}"
+                payload = {
+                    "ok": False,
+                    "exit_code": 1,
+                    "path": rel_posix,
+                    "replacements": 0,
+                    "error": err_msg,
+                }
+                return self._record_result(
+                    tool_name="fs_patch",
+                    args_json=args_json,
+                    args_hash=args_hash,
+                    pre_tree_hash=pre_tree_hash,
+                    post_tree_hash=pre_tree_hash,
+                    output_payload=payload,
+                    exit_code=1,
+                    effect_kind="direct_write",
+                    is_deterministic=True,
+                    started_at=t0,
+                )
 
-        updated = original.replace(search, replace)
-        atomic_write_bytes(resolved_path, updated.encode("utf-8"))
-        post_tree_hash = self.merkle.snapshot()
-        payload: dict[str, Any] = {
-            "ok": True,
-            "exit_code": 0,
-            "path": rel_posix,
-            "replacements": occurrences,
-        }
-        return self._finalize_write_mutation(
-            tool_name="fs_patch",
-            args_json=args_json,
-            args_hash=args_hash,
-            pre_tree_hash=pre_tree_hash,
-            post_tree_hash=post_tree_hash,
-            payload=payload,
-            effective_spool_chars=effective_spool_chars,
-            config=cfg,
-            started_at=t0,
-        )
-
-    def fs_delete(self, path: str, *, expand: bool = False) -> dict[str, Any]:
-        """Delete a single file inside the workspace and record the post-tree snapshot."""
-        resolved_path, rel_posix = self._check_policy_write(path, tool_name="fs_delete")
-        args_json, args_hash = canonicalize_args({"path": rel_posix})
-        pre_tree_hash = self.merkle.snapshot()
-        effective_spool_chars, cfg = self._effective_spool_chars(
-            tool_name="fs_delete", path=rel_posix
-        )
-
+        pre_tree_hash = self._ensure_pre_tree_hash()
         replayed = self._try_replay(
-            tool_name="fs_delete",
+            tool_name="fs_patch",
             args_json=args_json,
             args_hash=args_hash,
             pre_tree_hash=pre_tree_hash,
@@ -1282,8 +1521,43 @@ class WaymarkEngine:
         if replayed is not None:
             return replayed
 
+        updated_bytes = updated.encode("utf-8")
+        atomic_write_bytes(resolved_path, updated_bytes)
+        post_tree_hash = self.merkle.snapshot_paths(
+            [rel_posix], base_tree_hash=pre_tree_hash
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "exit_code": 0,
+            "path": rel_posix,
+            "replacements": occurrences,
+        }
+        return self._finalize_single_file_mutation(
+            tool_name="fs_patch",
+            args_json=args_json,
+            args_hash=args_hash,
+            rel_posix=rel_posix,
+            pre_tree_hash=pre_tree_hash,
+            post_tree_hash=post_tree_hash,
+            pre_bytes=raw_bytes,
+            post_bytes=updated_bytes,
+            payload=payload,
+            effective_spool_chars=effective_spool_chars,
+            config=cfg,
+            started_at=t0,
+        )
+
+    def fs_delete(self, path: str, *, expand: bool = False) -> dict[str, Any]:
+        """Delete a single file inside the workspace and record the post-tree snapshot."""
+        resolved_path, rel_posix = self._check_policy_write(path, tool_name="fs_delete")
+        args_json, args_hash = canonicalize_args({"path": rel_posix})
+        effective_spool_chars, cfg = self._effective_spool_chars(
+            tool_name="fs_delete", path=rel_posix
+        )
+
         t0 = time.perf_counter()
         if resolved_path.is_dir():
+            pre_tree_hash = self._ensure_pre_tree_hash()
             payload = {
                 "ok": False,
                 "exit_code": 1,
@@ -1302,6 +1576,44 @@ class WaymarkEngine:
                 is_deterministic=True,
                 started_at=t0,
             )
+
+        if not resolved_path.exists() and not resolved_path.is_symlink():
+            pre_tree_hash = self._ensure_pre_tree_hash()
+            payload = {
+                "ok": False,
+                "exit_code": 1,
+                "path": rel_posix,
+                "error": f"File not found: {rel_posix}",
+            }
+            return self._record_result(
+                tool_name="fs_delete",
+                args_json=args_json,
+                args_hash=args_hash,
+                pre_tree_hash=pre_tree_hash,
+                post_tree_hash=pre_tree_hash,
+                output_payload=payload,
+                exit_code=1,
+                effect_kind="direct_write",
+                is_deterministic=True,
+                started_at=t0,
+            )
+
+        pre_tree_hash = self._ensure_pre_tree_hash()
+        replayed = self._try_replay(
+            tool_name="fs_delete",
+            args_json=args_json,
+            args_hash=args_hash,
+            pre_tree_hash=pre_tree_hash,
+            effect_kind="direct_write",
+            expand=expand,
+            config=cfg,
+        )
+        if replayed is not None:
+            return replayed
+
+        pre_bytes: bytes | None = None
+        if resolved_path.is_file() and not resolved_path.is_symlink():
+            pre_bytes = resolved_path.read_bytes()
 
         if not safe_unlink(resolved_path):
             payload = {
@@ -1323,18 +1635,23 @@ class WaymarkEngine:
                 started_at=t0,
             )
 
-        post_tree_hash = self.merkle.snapshot()
+        post_tree_hash = self.merkle.snapshot_paths(
+            [rel_posix], base_tree_hash=pre_tree_hash
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "exit_code": 0,
             "path": rel_posix,
         }
-        return self._finalize_write_mutation(
+        return self._finalize_single_file_mutation(
             tool_name="fs_delete",
             args_json=args_json,
             args_hash=args_hash,
+            rel_posix=rel_posix,
             pre_tree_hash=pre_tree_hash,
             post_tree_hash=post_tree_hash,
+            pre_bytes=pre_bytes,
+            post_bytes=None,
             payload=payload,
             effective_spool_chars=effective_spool_chars,
             config=cfg,

@@ -178,6 +178,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "default": "checkpoint",
                     "description": "Human-readable label for the checkpoint.",
                 },
+                "verbose": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include per-file paths in skipped file/symlink warnings.",
+                },
             },
             "additionalProperties": False,
         },
@@ -523,7 +528,7 @@ class WaymarkMCPServer:
             "content": [
                 {
                     "type": "text",
-                    "text": json.dumps(payload, indent=2, ensure_ascii=False),
+                    "text": json.dumps(payload, separators=(",", ":"), ensure_ascii=False),
                 }
             ],
             "structuredContent": payload,
@@ -582,7 +587,8 @@ class WaymarkMCPServer:
         if name == "waymark_checkpoint":
             label_val = args.get("label")
             res = self.engine.checkpoint(
-                label="checkpoint" if label_val is None else str(label_val)
+                label="checkpoint" if label_val is None else str(label_val),
+                verbose=bool(args.get("verbose", False)),
             )
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
