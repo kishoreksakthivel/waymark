@@ -231,6 +231,8 @@ _TOOL_NAME_ALIASES: dict[str, tuple[str, ...]] = {
     "waymark_patch": ("waymark_patch", "fs_patch"),
     "fs_delete": ("fs_delete", "waymark_delete"),
     "waymark_delete": ("waymark_delete", "fs_delete"),
+    "waymark_batch_edit": ("waymark_batch_edit", "batch_edit"),
+    "batch_edit": ("batch_edit", "waymark_batch_edit"),
     "shell_exec": ("shell_exec", "waymark_exec", "waymark_run"),
     "waymark_exec": ("waymark_exec", "shell_exec", "waymark_run"),
     "waymark_run": ("waymark_run", "waymark_exec", "shell_exec"),
@@ -400,6 +402,8 @@ class CapabilityPolicy:
 
         raw_tool_rules = None
         raw_max_output_chars = None
+        raw_auto_ckpt_regex = None
+        raw_rewind_on_nonzero = False
         if policy_data is not None:
             raw_tool_rules = (
                 policy_data.get("tool_rules")
@@ -407,6 +411,28 @@ class CapabilityPolicy:
                 or policy_data.get("rules")
             )
             raw_max_output_chars = policy_data.get("max_output_chars")
+            raw_auto_ckpt_regex = policy_data.get("auto_checkpoint_regex")
+            if "rewind_on_nonzero" in policy_data and policy_data["rewind_on_nonzero"] is not None:
+                raw_rewind_val = policy_data["rewind_on_nonzero"]
+                if not isinstance(raw_rewind_val, bool):
+                    raise ValueError(
+                        f"policy 'rewind_on_nonzero' must be a boolean, got {type(raw_rewind_val).__name__}"
+                    )
+                raw_rewind_on_nonzero = raw_rewind_val
+
+        self.auto_checkpoint_regex: str | None = None
+        self._auto_checkpoint_compiled: re.Pattern[str] | None = None
+        if raw_auto_ckpt_regex is not None:
+            if not isinstance(raw_auto_ckpt_regex, str) or not raw_auto_ckpt_regex.strip():
+                raise ValueError("policy 'auto_checkpoint_regex' must be a non-empty string")
+            try:
+                self._auto_checkpoint_compiled = re.compile(raw_auto_ckpt_regex)
+            except re.error as exc:
+                raise ValueError(
+                    f"Invalid 'auto_checkpoint_regex' pattern {raw_auto_ckpt_regex!r}: {exc}"
+                ) from exc
+            self.auto_checkpoint_regex = raw_auto_ckpt_regex
+        self.rewind_on_nonzero: bool = raw_rewind_on_nonzero
 
         self.tool_rules: dict[str, int | None] = _parse_tool_rules(raw_tool_rules)
         self.max_output_chars: int | None = _validate_max_output_chars(
@@ -473,7 +499,34 @@ class CapabilityPolicy:
             }
         if self.max_output_chars is not None:
             data["max_output_chars"] = self.max_output_chars
+        if self.auto_checkpoint_regex is not None:
+            data["auto_checkpoint_regex"] = self.auto_checkpoint_regex
+        if self.rewind_on_nonzero:
+            data["rewind_on_nonzero"] = self.rewind_on_nonzero
         return data
+
+    def should_auto_checkpoint(self, command: str) -> bool:
+        """Return True if *command* matches configured `auto_checkpoint_regex`."""
+        return bool(
+            self._auto_checkpoint_compiled is not None
+            and self._auto_checkpoint_compiled.search(command)
+        )
+
+    def is_read_allowed_rel(self, rel_posix: str) -> bool:
+        """Fast check for whether a known-confined *rel_posix* path is readable."""
+        if (
+            _matches_compiled_globs(
+                rel_posix, self._deny_globs_compiled, match_ancestors=True
+            )
+            is not None
+        ):
+            return False
+        return (
+            _matches_compiled_globs(
+                rel_posix, self._allow_read_compiled, match_ancestors=False
+            )
+            is not None
+        )
 
     def _resolve_confined_path(
         self, raw_path: str, action: str
@@ -662,6 +715,8 @@ class CapabilityPolicy:
                 "waymark_write",
                 "waymark_patch",
                 "waymark_delete",
+                "waymark_batch_edit",
+                "batch_edit",
             )
             rule_list = self.write_rules if is_write_tool else self.read_rules
             compiled = _compile_policy_globs([r.pattern for r in rule_list])

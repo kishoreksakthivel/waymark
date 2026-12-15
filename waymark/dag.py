@@ -53,13 +53,71 @@ class NodeNotFoundError(WaymarkStorageError, KeyError):
 
 
 def _row_to_node(row: tuple[Any, ...]) -> dict[str, Any]:
-    """Convert a SQLite row tuple into a structured node dictionary."""
+    """Convert a SQLite row tuple into a structured node dictionary without duplicate *_json fields."""
     raw = dict(zip(_NODE_COLUMNS, row))
     raw["is_deterministic"] = bool(raw["is_deterministic"])
     raw["replayed"] = bool(raw["replayed"])
-    raw["args"] = json.loads(raw["args_json"]) if raw["args_json"] else {}
-    raw["output"] = json.loads(raw["output_json"]) if raw["output_json"] else {}
+    raw_args_json = raw.pop("args_json", "")
+    raw_output_json = raw.pop("output_json", "")
+    raw["args"] = json.loads(raw_args_json) if raw_args_json else {}
+    raw["output"] = json.loads(raw_output_json) if raw_output_json else {}
     return raw
+
+
+def summarize_node_target(
+    tool_name: str, args: dict[str, Any], output: dict[str, Any] | None = None
+) -> str:
+    """Extract a concise target path, command, or label summary for a DAG node."""
+    out = output or {}
+    if tool_name in ("fs_read", "fs_write", "fs_patch", "fs_delete"):
+        path = str(args.get("path", out.get("path", "")))
+        if tool_name == "fs_read" and (
+            args.get("start_line") is not None or args.get("end_line") is not None
+        ):
+            s = args.get("start_line") or 1
+            e = args.get("end_line") or "end"
+            return f"{path}:{s}-{e}"
+        return path
+    if tool_name == "waymark_batch_edit":
+        edits = args.get("edits") or []
+        paths: list[str] = []
+        for item in edits:
+            if isinstance(item, dict) and item.get("path"):
+                p = str(item["path"])
+                if p not in paths:
+                    paths.append(p)
+        preview = ", ".join(paths[:3])
+        if len(paths) > 3:
+            preview += f", +{len(paths) - 3} more"
+        return f"{len(edits)} edits ({preview})" if preview else f"{len(edits)} edits"
+    if tool_name == "shell_exec":
+        cmd = str(args.get("command", out.get("command", ""))).strip()
+        if len(cmd) > 64:
+            cmd = cmd[:61] + "..."
+        return f'"{cmd}"'
+    if tool_name == "checkpoint":
+        return f"label={args.get('label', out.get('label', 'checkpoint'))}"
+    if tool_name == "init":
+        return "workspace-root"
+    return ""
+
+
+def format_compact_node_line(
+    node: dict[str, Any], *, head_id: int | None = None
+) -> str:
+    """Format one compact summary line for a DAG node (`node_id`, `tool`, target, status/exit, duration)."""
+    branch = node.get("branch_name") or "main"
+    tool = str(node["tool_name"])
+    target = summarize_node_target(tool, node.get("args") or {}, node.get("output") or {})
+    exit_code = int(node["exit_code"])
+    status = "ok" if exit_code == 0 else "err"
+    head_tag = " [HEAD]" if head_id is not None and int(node["node_id"]) == int(head_id) else ""
+    replay_tag = " [replayed]" if node.get("replayed") else ""
+    target_part = f" {target}" if target else ""
+    return (
+        f"#{node['node_id']} [{branch}] {tool}{target_part} "
+        f"{status} exit={exit_code} {node['duration_ms']}ms{head_tag}{replay_tag}"
+    )
 
 
 class ExecutionDAG:
@@ -253,6 +311,7 @@ class ExecutionDAG:
         )
         now = time.time()
 
+        tc_before = self.conn.total_changes
         with sqlite_tx(self.conn):
             cursor = self.conn.execute(
                 """
@@ -299,9 +358,16 @@ class ExecutionDAG:
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_branch', ?);",
                 (resolved_branch,),
             )
+        self.merkle._note_external_db_writes(self.conn.total_changes - tc_before)
         return new_node_id
 
-    def checkout(self, node_id: int, branch_name: str | None = None) -> dict[str, Any]:
+    def checkout(
+        self,
+        node_id: int,
+        branch_name: str | None = None,
+        *,
+        base_tree_hash: str | None = None,
+    ) -> dict[str, Any]:
         """Move HEAD to *node_id* (optionally switching/creating *branch_name*) and restore tree."""
         with sqlite_tx(self.conn, immediate=True):
             node = self.get_node(node_id)
@@ -313,8 +379,11 @@ class ExecutionDAG:
             else:
                 target_branch = node["branch_name"] or self.get_active_branch()
 
-            restore_summary = self.merkle.restore_tree(node["post_tree_hash"])
+            restore_summary = self.merkle.restore_tree(
+                node["post_tree_hash"], base_tree_hash=base_tree_hash
+            )
 
+            tc_before = self.conn.total_changes
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('head_node_id', ?);",
                 (str(node["node_id"]),),
@@ -323,6 +392,7 @@ class ExecutionDAG:
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_branch', ?);",
                 (target_branch,),
             )
+            self.merkle._note_external_db_writes(self.conn.total_changes - tc_before)
 
         return {
             "node_id": node["node_id"],
@@ -421,6 +491,7 @@ class ExecutionDAG:
         est_saved = max(0, (raw_val - emitted_val) // 4)
         timestamp = ts if ts is not None else datetime.now(timezone.utc).isoformat()
 
+        tc_before = self.conn.total_changes
         with sqlite_tx(self.conn):
             cursor = self.conn.execute(
                 """
@@ -446,7 +517,9 @@ class ExecutionDAG:
                     est_saved,
                 ),
             )
-            return int(cursor.lastrowid)
+            row_id = int(cursor.lastrowid)
+        self.merkle._note_external_db_writes(self.conn.total_changes - tc_before)
+        return row_id
 
     def record_event(
         self,
@@ -474,6 +547,7 @@ class ExecutionDAG:
         clean_exit = int(exit_code) if exit_code is not None else None
         clean_duration = max(0, int(duration_ms))
 
+        tc_before = self.conn.total_changes
         with sqlite_tx(self.conn):
             cursor = self.conn.execute(
                 """
@@ -503,7 +577,9 @@ class ExecutionDAG:
                     summary,
                 ),
             )
-            return int(cursor.lastrowid)
+            row_id = int(cursor.lastrowid)
+        self.merkle._note_external_db_writes(self.conn.total_changes - tc_before)
+        return row_id
 
     def get_events(
         self,
@@ -1028,6 +1104,7 @@ class ExecutionDAG:
                     (anc, int(ext_id)),
                 )
 
+            tc_before = self.conn.total_changes
             # Delete leaf-first within the branch to satisfy parent_id foreign keys.
             remaining = set(deleted_ids)
             while remaining:
@@ -1044,6 +1121,7 @@ class ExecutionDAG:
                     [(nid,) for nid in leaves],
                 )
                 remaining.difference_update(leaves)
+            self.merkle._note_external_db_writes(self.conn.total_changes - tc_before)
 
         return len(deleted_ids)
 
@@ -1155,12 +1233,14 @@ class ExecutionDAG:
                 )
             if unreachable_blobs:
                 self.conn.executemany(
-                    "DELETE FROM stat_cache WHERE blob_sha256 = ?;",
+                    "DELETE FROM stat_cache WHERE blob_hash = ?;",
                     [(sha,) for sha in unreachable_blobs],
                 )
 
             for sha in unreachable_blobs:
                 self.merkle.cas.delete(sha)
+
+        self.merkle.invalidate_stat_cache()
 
         return {
             "live_nodes": len(node_rows),

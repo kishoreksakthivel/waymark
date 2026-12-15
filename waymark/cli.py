@@ -47,6 +47,9 @@ def _summarize_args(tool_name: str, args: dict[str, Any]) -> str:
             e = args.get("end_line") or "end"
             return f"{path}:{s}-{e}"
         return path
+    if tool_name == "waymark_batch_edit":
+        edits = args.get("edits") or []
+        return f"{len(edits)} edits"
     if tool_name == "shell_exec":
         cmd = str(args.get("command", "")).strip()
         if len(cmd) > 48:

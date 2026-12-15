@@ -14,8 +14,8 @@ from typing import Any, BinaryIO
 from waymark import __version__
 from waymark.cas import WaymarkStorageError
 from waymark.cli import format_dag_log
-from waymark.dag import NodeNotFoundError
-from waymark.engine import WaymarkEngine
+from waymark.dag import NodeNotFoundError, format_compact_node_line
+from waymark.engine import WaymarkEngine, parse_checkpoint_id
 from waymark.merkle import TreeNotFoundError
 from waymark.policy import PolicyViolationError
 
@@ -162,6 +162,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "default": False,
                     "description": "Bypass CAS output spooling and replay reference deduplication.",
                 },
+                "tail_lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional trailing line count filter (full output remains in CAS).",
+                },
+                "grep_pattern": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional regex line filter applied before tail_lines (full output remains in CAS).",
+                },
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -233,7 +243,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "waymark_log",
-        "description": "Inspect recent execution DAG nodes, branches, HEAD, and ASCII graph.",
+        "description": (
+            "Inspect execution DAG nodes, branches, HEAD, and ASCII graph. "
+            "Compact by default (ASCII DAG + one summary line per node); pass "
+            "verbose=true or node_id to inspect full args and output payloads."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -246,6 +260,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "integer",
                     "minimum": 1,
                     "description": "Maximum number of recent nodes to include.",
+                },
+                "verbose": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return full node dicts including parsed args and output payloads.",
+                },
+                "node_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional node ID (e.g. '5' or '#5') to inspect with full args and output.",
                 },
             },
             "additionalProperties": False,
@@ -322,6 +346,135 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "waymark_config",
+        "description": (
+            "Read-only runtime configuration summary (effective root, allow_exec prefixes, "
+            "default ignores, gitignore status, max file bytes, spool threshold, and auto-checkpoint rules)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "waymark_find",
+        "description": "Find non-ignored, policy-readable files matching a glob pattern.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "glob_pattern": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Glob pattern (e.g. '*.py' or 'src/**/*.py') matched against relative paths.",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 100,
+                    "description": "Maximum matching paths to return (default: 100).",
+                },
+            },
+            "required": ["glob_pattern"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "waymark_grep",
+        "description": (
+            "Search non-ignored, policy-readable UTF-8 text files by regex and return "
+            "path:line_number:line_text matches."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Regular expression pattern to search for.",
+                },
+                "glob_filter": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional glob pattern restricting searched files.",
+                },
+                "max_matches": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 50,
+                    "description": "Maximum number of matching lines to return (default: 50).",
+                },
+                "context_lines": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Context lines before and after each match (default: 0).",
+                },
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "waymark_batch_edit",
+        "description": (
+            "Atomically apply multiple write and patch edits across files. "
+            "Pre-validates all edits in memory before mutating disk and records "
+            "a single DAG node and Merkle tree snapshot."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Ordered list of write/patch edit objects.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": {
+                                "type": "string",
+                                "enum": ["write", "patch"],
+                                "description": "Operation type: 'write' or 'patch'.",
+                            },
+                            "action": {
+                                "type": "string",
+                                "enum": ["write", "patch"],
+                                "description": "Alias for 'op'.",
+                            },
+                            "path": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Relative path inside the workspace.",
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "UTF-8 file content for 'write'.",
+                            },
+                            "search": {
+                                "type": "string",
+                                "description": "Exact search text for 'patch'.",
+                            },
+                            "replace": {
+                                "type": "string",
+                                "description": "Replacement text for 'patch'.",
+                            },
+                        },
+                        "required": ["path"],
+                        "additionalProperties": False,
+                    },
+                },
+                "expand": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass replay reference deduplication and diff spooling.",
+                },
+            },
+            "required": ["edits"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -329,15 +482,64 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+def _validate_schema_value(
+    tool_name: str, key: str, prop: dict[str, Any], val: Any
+) -> None:
+    expected_type = prop.get("type")
+    if expected_type == "string":
+        if not isinstance(val, str):
+            raise TypeError(f"Argument '{key}' must be a string")
+        min_len = prop.get("minLength")
+        if min_len is not None and len(val) < int(min_len):
+            raise ValueError(f"Argument '{key}' must have length >= {min_len}")
+        pattern = prop.get("pattern")
+        if pattern is not None and not re.match(pattern, val):
+            raise ValueError(
+                f"Argument '{key}' does not match required pattern {pattern}"
+            )
+        enum_vals = prop.get("enum")
+        if enum_vals is not None and val not in enum_vals:
+            raise ValueError(
+                f"Argument '{key}' must be one of {', '.join(repr(v) for v in enum_vals)}"
+            )
+    elif expected_type == "integer":
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise TypeError(f"Argument '{key}' must be an integer")
+        minimum = prop.get("minimum")
+        if minimum is not None and val < int(minimum):
+            raise ValueError(f"Argument '{key}' must be >= {minimum}")
+    elif expected_type == "boolean":
+        if not isinstance(val, bool):
+            raise TypeError(f"Argument '{key}' must be a boolean")
+    elif expected_type == "array":
+        if not isinstance(val, list):
+            raise TypeError(f"Argument '{key}' must be an array")
+        min_items = prop.get("minItems")
+        if min_items is not None and len(val) < int(min_items):
+            raise ValueError(f"Argument '{key}' must contain at least {min_items} item(s)")
+        item_schema = prop.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(val):
+                _validate_schema_value(tool_name, f"{key}[{idx}]", item_schema, item)
+    elif expected_type == "object":
+        if not isinstance(val, dict):
+            raise TypeError(f"Argument '{key}' must be an object")
+        _validate_tool_arguments(tool_name, prop, val, prefix=f"{key}.")
+
+
 def _validate_tool_arguments(
-    tool_name: str, schema: dict[str, Any], args: dict[str, Any]
+    tool_name: str,
+    schema: dict[str, Any],
+    args: dict[str, Any],
+    *,
+    prefix: str = "",
 ) -> None:
     """Validate *args* strictly against a tool's JSON Schema `inputSchema`."""
     properties: dict[str, dict[str, Any]] = schema.get("properties", {})
     required: list[str] = schema.get("required", [])
 
     if schema.get("additionalProperties") is False:
-        unknown = [k for k in args if k not in properties]
+        unknown = [f"{prefix}{k}" for k in args if k not in properties]
         if unknown:
             raise ValueError(
                 f"Unknown argument(s) for {tool_name}: {', '.join(sorted(unknown))}"
@@ -345,35 +547,13 @@ def _validate_tool_arguments(
 
     for req_key in required:
         if req_key not in args or args[req_key] is None:
-            raise KeyError(req_key)
+            raise KeyError(f"{prefix}{req_key}")
 
     for key, val in args.items():
         prop = properties.get(key)
-        if prop is None:
+        if prop is None or val is None:
             continue
-        if val is None:
-            continue
-        expected_type = prop.get("type")
-        if expected_type == "string":
-            if not isinstance(val, str):
-                raise TypeError(f"Argument '{key}' must be a string")
-            min_len = prop.get("minLength")
-            if min_len is not None and len(val) < int(min_len):
-                raise ValueError(f"Argument '{key}' must have length >= {min_len}")
-            pattern = prop.get("pattern")
-            if pattern is not None and not re.match(pattern, val):
-                raise ValueError(
-                    f"Argument '{key}' does not match required pattern {pattern}"
-                )
-        elif expected_type == "integer":
-            if isinstance(val, bool) or not isinstance(val, int):
-                raise TypeError(f"Argument '{key}' must be an integer")
-            minimum = prop.get("minimum")
-            if minimum is not None and val < int(minimum):
-                raise ValueError(f"Argument '{key}' must be >= {minimum}")
-        elif expected_type == "boolean":
-            if not isinstance(val, bool):
-                raise TypeError(f"Argument '{key}' must be a boolean")
+        _validate_schema_value(tool_name, f"{prefix}{key}", prop, val)
 
 
 def _set_binary_stdio_windows() -> None:
@@ -581,6 +761,8 @@ class WaymarkMCPServer:
                 timeout_sec=30 if timeout_val is None else int(timeout_val),
                 deterministic=bool(args.get("deterministic", False)),
                 expand=bool(args.get("expand", False)),
+                tail_lines=args.get("tail_lines"),
+                grep_pattern=args.get("grep_pattern"),
             )
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
@@ -616,6 +798,27 @@ class WaymarkMCPServer:
         if name == "waymark_log":
             show_all = bool(args.get("all", False))
             limit = args.get("limit")
+            verbose = bool(args.get("verbose", False))
+            node_id_arg = args.get("node_id")
+            head_id = self.engine.dag.get_head_id()
+            ascii_dag = format_dag_log(
+                self.engine.dag, show_all=show_all, limit=limit
+            )
+
+            if node_id_arg is not None:
+                target_id = parse_checkpoint_id(node_id_arg)
+                node = self.engine.dag.get_node(target_id)
+                payload = {
+                    "ok": True,
+                    "active_branch": self.engine.dag.get_active_branch(),
+                    "head_node_id": head_id,
+                    "branches": self.engine.dag.get_branches(),
+                    "ascii": ascii_dag,
+                    "node": node,
+                    "nodes": [node],
+                }
+                return self._tool_result(payload, is_error=False)
+
             nodes = (
                 self.engine.dag.get_all_nodes()
                 if show_all
@@ -626,15 +829,19 @@ class WaymarkMCPServer:
                 if limit_int < 1:
                     raise ValueError("limit must be >= 1")
                 nodes = nodes[-limit_int:]
+
+            formatted_nodes: list[Any] = (
+                nodes
+                if verbose
+                else [format_compact_node_line(n, head_id=head_id) for n in nodes]
+            )
             payload = {
                 "ok": True,
                 "active_branch": self.engine.dag.get_active_branch(),
-                "head_node_id": self.engine.dag.get_head_id(),
+                "head_node_id": head_id,
                 "branches": self.engine.dag.get_branches(),
-                "nodes": nodes,
-                "ascii": format_dag_log(
-                    self.engine.dag, show_all=show_all, limit=limit
-                ),
+                "ascii": ascii_dag,
+                "nodes": formatted_nodes,
             }
             return self._tool_result(payload, is_error=False)
 
@@ -657,6 +864,36 @@ class WaymarkMCPServer:
 
         if name == "waymark_stats":
             res = self.engine.stats(branch=args.get("branch"))
+            return self._tool_result(res, is_error=not bool(res.get("ok", True)))
+
+        if name == "waymark_config":
+            res = self.engine.get_runtime_config()
+            return self._tool_result(res, is_error=not bool(res.get("ok", True)))
+
+        if name == "waymark_find":
+            max_res = args.get("max_results")
+            res = self.engine.find_files(
+                args["glob_pattern"],
+                max_results=100 if max_res is None else int(max_res),
+            )
+            return self._tool_result(res, is_error=not bool(res.get("ok", True)))
+
+        if name == "waymark_grep":
+            max_m = args.get("max_matches")
+            ctx_l = args.get("context_lines")
+            res = self.engine.grep_files(
+                args["pattern"],
+                glob_filter=args.get("glob_filter"),
+                max_matches=50 if max_m is None else int(max_m),
+                context_lines=0 if ctx_l is None else int(ctx_l),
+            )
+            return self._tool_result(res, is_error=not bool(res.get("ok", True)))
+
+        if name == "waymark_batch_edit":
+            res = self.engine.batch_edit(
+                args["edits"],
+                expand=bool(args.get("expand", False)),
+            )
             return self._tool_result(res, is_error=not bool(res.get("ok", True)))
 
         raise KeyError(f"Unknown tool: {name}")

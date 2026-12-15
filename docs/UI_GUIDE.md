@@ -1,4 +1,4 @@
-# `waymark` v1.2.0 UI Guide (GitUp-Style Dashboard)
+# `waymark` v1.3.0 UI Guide (GitUp-Style Dashboard)
 
 The **Waymark Localhost UI** turns your AI agent's execution history into a tactile, visual workspace—letting you explore every file change, read full spooled logs, compare checkpoints, rewind broken edits, and create experimental branches without needing to memorize Git commands.
 

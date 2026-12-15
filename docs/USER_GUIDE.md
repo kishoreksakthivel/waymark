@@ -1,4 +1,4 @@
-# `waymark` v1.2 User Guide
+# `waymark` v1.3 User Guide
 
 `waymark` is a local-first, zero-dependency Python (`>= 3.10`) execution sandbox, time-travel debugger, token-saving layer, structured observability suite, GitUp-style localhost GUI, and MCP server for AI coding agents and developers. It intercepts file operations and shell commands, validates them against a workspace capability firewall, records every transition as a content-addressed Merkle snapshot in a SQLite execution DAG, caches deterministic steps for 0 ms replay, keeps agent context lean via CAS output spooling, error-weighted slicing, Merkle post-mutation deltas, and replay reference deduplication, and lets you visually explore and rewind workspaces in your browser.
 
@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`git` / `git stash`** | Source control for human-authored commits | Manual commits or coarse stashes | Touches `.git` refs, index, or stash stack | None | None |
 | **Docker / VM Sandbox** | OS-level process & network isolation | Heavy container/image layers | Slow container rebuild or volume reset | Kernel/network isolation | None |
-| **`waymark` v1.2** | Execution DAG, capability firewall, token-saving layer, & localhost GUI | Every tool call (`read`, `write`, `patch`, `delete`, `exec`, `checkpoint`) | O(changed files) atomic restore without touching `.git` | Pre-execution path & command firewall (`.waymark/policy.json`) | 0 ms replay + CAS output spooling, `event_log`, `waymark metrics`, & GitUp-style browser GUI |
+| **`waymark` v1.3** | Execution DAG, capability firewall, token-saving layer, & localhost GUI | Every tool call (`read`, `write`, `patch`, `batch_edit`, `delete`, `exec`, `checkpoint`) | O(changed files) atomic restore without touching `.git` | Pre-execution path & command firewall (`.waymark/policy.json`) + `auto_checkpoint_regex` | 0 ms replay, CAS spooling, `tail_lines`/`grep_pattern` shaping, compact `waymark_log`, `waymark_find`/`grep`, & GitUp-style browser GUI |
 
 **What `waymark` IS:**
 - An **execution flight recorder** stored completely inside `.waymark/` alongside your project.
@@ -53,7 +53,7 @@ python -m waymark --version
 Expected output:
 
 ```text
-waymark 1.2.0
+waymark 1.3.0
 ```
 
 ### Option B: Offline Editable Install (`waymark` Console Command)
@@ -244,7 +244,7 @@ GC complete:
 All commands accept two global options placed **before** the subcommand:
 
 - `-C <path>`, `--workspace <path>`: Target workspace root (defaults to `.`).
-- `--version`: Print `waymark 1.2.0` and exit.
+- `--version`: Print `waymark 1.3.0` and exit.
 
 ```bash
 waymark -C /path/to/repo status
@@ -464,13 +464,14 @@ Add these instructions to your repository's agent rules so the model uses `wayma
 
 ```markdown
 ## Waymark Sandbox Workflow
-- Use `waymark_read`, `waymark_write`, `waymark_patch`, `waymark_delete`, and `waymark_exec` for workspace edits and test runs so every step is captured in the execution DAG.
+- Inspect active runtime limits and allowed command prefixes with `waymark_config` (without reading `.waymark/policy.json`), and search code with `waymark_find` / `waymark_grep`.
+- Use `waymark_read`, `waymark_write`, `waymark_patch`, `waymark_batch_edit`, `waymark_delete`, and `waymark_exec` for workspace edits and test runs so every step is captured in the execution DAG.
 - Before any multi-file refactor or risky command, call `waymark_checkpoint` with a short label (e.g. `"pre-auth-refactor"`).
-- Pass `deterministic: true` to `waymark_exec` for repeatable builds, linters, and test commands so rewound branches hit the 0ms replay cache.
-- If an edit or refactor breaks tests, inspect `waymark_log` / `waymark_diff` and rewind via `waymark_checkout` with a descriptive `branch_name` rather than manually reverting files.
+- Pass `deterministic: true` to `waymark_exec` for repeatable builds, linters, and test commands so rewound branches hit the 0ms replay cache, and use `tail_lines` / `grep_pattern` when running verbose test/build logs.
+- If an edit or refactor breaks tests, inspect `waymark_log` (or pass `node_id` / `verbose: true` for payloads) / `waymark_diff` and rewind via `waymark_checkout` with a descriptive `branch_name` rather than manually reverting files.
 ```
 
-### MCP Tool Reference (All 12 Tools)
+### MCP Tool Reference (All 16 Tools)
 
 Every `tools/call` response returns `content: [{"type": "text", "text": "..."}]`, `structuredContent` (the structured dictionary below), and `isError` (`true` on policy violation, missing node/tree/CAS object, invalid args, or `ok: false`).
 
@@ -479,15 +480,19 @@ Every `tools/call` response returns `content: [{"type": "text", "text": "..."}]`
 | `waymark_read` | `path*` (str), `start_line` (int >= 1), `end_line` (int >= 1), `expand` (bool, default `false`) | **Yes** | `ok`, `exit_code`, `path`, `content`, `total_lines`, `start_line`, `end_line`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `spooled`/`blob_hash`/`replay_ref` |
 | `waymark_write` | `path*` (str), `content*` (str), `expand` (bool, default `false`) | **Yes** | `ok`, `exit_code`, `path`, `bytes_written`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `workspace_delta`/`replay_ref` |
 | `waymark_patch` | `path*` (str), `search*` (str), `replace*` (str), `expand` (bool, default `false`) | **Yes** | `ok`, `exit_code`, `path`, `replacements`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `workspace_delta`/`replay_ref` |
+| `waymark_batch_edit` | `edits*` (non-empty list of `{op/action: "write"\|"patch", path*, content?, search?, replace?}`), `expand` (bool, default `false`) | **Yes** | `ok`, `exit_code`, `edits_applied`, `files_modified`, `paths`, `replacements`, `bytes_written`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `workspace_delta`/`delta_blob_hash`/`replay_ref` |
 | `waymark_delete` | `path*` (str), `expand` (bool, default `false`) | **Yes** | `ok`, `exit_code`, `path`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `workspace_delta`/`replay_ref` |
-| `waymark_exec` | `command*` (str), `timeout_sec` (int >= 1, default `30`), `deterministic` (bool, default `false`), `expand` (bool, default `false`) | **Only if `deterministic=true`** | `ok`, `exit_code`, `command`, `stdout`, `stderr`, `timed_out`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `spooled`/`blob_hash`/`workspace_delta`/`loop_guard`/`replay_ref` |
-| `waymark_checkpoint` | `label` (str, default `"checkpoint"`) | No | `ok`, `label`, `total_files`, `warnings`, `exit_code`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
+| `waymark_find` | `glob_pattern*` (str), `max_results` (int >= 1, default `100`) | No (read-only) | `ok`, `glob_pattern`, `matches`, `count`, `total_matches`, `truncated` |
+| `waymark_grep` | `pattern*` (str), `glob_filter` (str), `max_matches` (int >= 1, default `50`), `context_lines` (int >= 0, default `0`) | No (read-only) | `ok`, `pattern`, `glob_filter`, `matches` (`path:line:text`), `output`, `match_count`, `files_searched`, `skipped_binary`, `skipped_oversized`, `truncated` |
+| `waymark_exec` | `command*` (str), `timeout_sec` (int >= 1, default `30`), `deterministic` (bool, default `false`), `expand` (bool, default `false`), `tail_lines` (int >= 1), `grep_pattern` (str) | **Only if `deterministic=true`** | `ok`, `exit_code`, `command`, `stdout`, `stderr`, `timed_out`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash`, optional `spooled`/`blob_hash`/`workspace_delta`/`loop_guard`/`replay_ref`/`auto_checkpoint_node_id`/`rewound`/`rewound_to_node_id` |
+| `waymark_checkpoint` | `label` (str, default `"checkpoint"`), `verbose` (bool, default `false`) | No | `ok`, `label`, `total_files`, `warnings`, `exit_code`, `node_id`, `replayed`, `duration_ms`, `pre_tree_hash`, `post_tree_hash` |
 | `waymark_checkout` | `node_id*` (int >= 1), `branch_name` (str) | No (restores tree) | `ok`, `node_id`, `branch_name`, `tree_hash`, `restore` (`{tree_hash, written, deleted, unchanged}`) |
 | `waymark_diff` | `node_a*` (int >= 1), `node_b*` (int >= 1) | No (read-only) | `ok`, `node_a`, `node_b`, `tree_a`, `tree_b`, `added`, `removed`, `modified`, `diffs`, `binary` |
-| `waymark_log` | `all` (bool, default `false`), `limit` (int >= 1) | No (read-only) | `ok`, `active_branch`, `head_node_id`, `branches`, `nodes`, `ascii` |
+| `waymark_log` | `all` (bool, default `false`), `limit` (int >= 1), `verbose` (bool, default `false`), `node_id` (str, e.g. `"5"` or `"#5"`) | No (read-only) | `ok`, `active_branch`, `head_node_id`, `branches`, `ascii`, `nodes` (compact summary lines when `verbose=false`, full parsed node dicts without `*_json` duplicates when `verbose=true` or `node_id` set), optional `node` |
 | `waymark_read_slice` | `blob_hash*` (64-hex sha256), `start_line` (int >= 1, default `1`), `end_line` (int >= 1, default `100`) | No (CAS read) | `ok`, `blob_hash`, `start_line`, `end_line`, `total_lines`, `content`, `truncated` |
 | `waymark_diff_since` | `checkpoint_id*` (str), `path_prefix` (str) | No (read-only) | `ok`, `checkpoint_id`, `path_prefix`, `tree_a`, `tree_b`, `added`, `removed`, `modified`, `binary`, `diff_text`, `diffs`, `spooled`, optional `blob_hash` |
 | `waymark_stats` | `branch` (str) | No (read-only) | `ok`, `branch`, `total_calls`, `by_mechanism`, `mechanism_details`, `replay_hits`, `replay_ref_hits`, `replay_hit_rate`, `total_raw_chars`, `total_emitted_chars`, `total_est_tokens_saved` |
+| `waymark_config` | *(none)* | No (read-only) | `ok`, `effective_root`, `allow_exec_prefixes`, `default_ignores`, `honor_gitignore`, `max_file_bytes`, `spool_threshold_chars`, optional `auto_checkpoint_rules` |
 
 When a deterministic replay hit occurs, `structuredContent` also includes `replayed_from_node_id`, `replayed: true`, and `duration_ms: 0`.
 
@@ -508,10 +513,11 @@ Whenever a tool output exceeds `effective_spool_chars`:
    `[waymark:cas_spool hash="<sha256>" ranges="<1-based-ranges>/<total_lines>" saved_tokens=~<est> — call waymark_read_slice(hash, start_line, end_line) to inspect]`
 
 ### 2. Merkle Post-Mutation Deltas, Replay References & Loop Guard
-- **Post-Mutation Workspace Deltas:** When `waymark_write`, `waymark_patch`, `waymark_delete`, or `waymark_exec` mutates tracked workspace files (`pre_tree_hash != post_tree_hash`), a compact `workspace_delta` summary + unified diff hunks is attached (spooled via CAS if large). Use `waymark_diff_since(checkpoint_id, path_prefix)` to inspect cumulative changes since any earlier checkpoint.
-- **Replay Reference Deduplication:** When a deterministic call hits the replay cache for output already emitted earlier on the active branch (and `replay_dedup_mode == "reference"`), Waymark emits a lightweight pointer instead of repeating the payload:
+- **Post-Mutation Workspace Deltas:** When `waymark_write`, `waymark_patch`, `waymark_batch_edit`, `waymark_delete`, or `waymark_exec` mutates tracked workspace files (`pre_tree_hash != post_tree_hash`), a compact `workspace_delta` summary + unified diff hunks is attached (spooled via CAS if large). Use `waymark_diff_since(checkpoint_id, path_prefix)` to inspect cumulative changes since any earlier checkpoint.
+- **Exec Output Shaping (`grep_pattern` & `tail_lines`):** Passing `grep_pattern` and/or `tail_lines` to `waymark_exec` filters verbose build/test logs in the returned response while still storing the complete raw output in CAS.
+- **Replay Reference Deduplication (with Small-Output Bypass):** When a deterministic call hits the replay cache for output already emitted earlier on the active branch (and `replay_dedup_mode == "reference"`), Waymark emits a lightweight pointer instead of repeating the payload:
   `[waymark:replay_hit checkpoint="<id>" status="unchanged" raw_chars=<n> saved_tokens=~<est> — pass expand=true if full output is needed]`
-  Pass `expand=true` to retrieve the full un-deduplicated/un-spooled output.
+  For unspooled `waymark_exec` outputs whose UTF-8 `stdout` + `stderr` byte length is shorter than the replay reference pointer itself, Waymark returns the raw `stdout`/`stderr` directly instead of the stub. Pass `expand=true` to retrieve full un-deduplicated/un-spooled output in any case.
 - **Loop Guard:** Tracks consecutive identical normalized command failures (`exit_code != 0`) on the active branch. On the 2nd+ consecutive identical failure, appends:
   `[waymark:loop_guard] Identical command failed <count>x consecutively on branch "<branch>"; consider waymark_checkout to branch or roll back.`
 
@@ -632,6 +638,7 @@ waymark ui
 2. **`deny_globs` Always Wins:** Both the resolved path and the lexical path inside the workspace are checked against `deny_globs` (including ancestor directories). Even if `allow_write` is `["**/*"]`, writing `.env.local` or `.git/config` is blocked.
 3. **`allow_read` / `allow_write`:** Must match at least one glob for the requested operation.
 4. **Command Firewall (`allow_exec` & `deny_exec_patterns`):** First checks the entire command string against `deny_exec_patterns` (case-insensitive, word/executable boundary-aware). Next splits the command on unquoted `;`, `&&`, `||`, `|`, and newlines, and checks that **every** segment matches a prefix in `allow_exec` (or `"*"` if wildcarded).
+5. **Optional Auto-Checkpoint & Auto-Rewind (`auto_checkpoint_regex` & `rewind_on_nonzero`):** If `auto_checkpoint_regex` is set in `.waymark/policy.json`, matching commands automatically record a pre-execution `checkpoint` node before executing. If `rewind_on_nonzero: true` is also set and the command exits non-zero, `waymark` automatically checks out that pre-execution checkpoint (reporting `rewound: true` and `rewound_to_node_id`).
 
 ### Policy Recipes
 
@@ -709,7 +716,7 @@ venv/
 Thumbs.db
 ```
 
-- **Hard-enforced ignores:** `.git` and `.waymark` are always ignored in `IgnoreMatcher` even if removed from `.waymarkignore` or negated with `!`.
+- **Built-in & nested exclusions:** `.git/`, `.waymark/`, `build/`, and `.gradle/` are built-in exclusions (`BUILTIN_DEFAULT_IGNORES`), and nested `.gitignore` files in subdirectories are evaluated with directory-scoped patterns so ignored subtrees are pruned before descending.
 - **Supported syntax:** Comments (`#`), blank lines, unanchored globs (`*.pyc`), anchored/slash paths (`/root.txt`, `logs/**/*.log`), directory-only patterns (`build/`), and negations (`!important.log`).
 - **Large binary threshold (`max_file_size_bytes`):** Defaults to `10 * 1024 * 1024` (**10 MB**). Any tracked file larger than `max_file_size_bytes` is skipped during `snapshot()` with a recorded warning (`"Skipped oversized file (...): <rel_path>"`), preventing multi-hundred-megabyte artifacts from stalling snapshots or bloating `.waymark/objects/`.
 

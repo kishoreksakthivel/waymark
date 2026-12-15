@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import platform
 import sys
 import tempfile
@@ -110,7 +111,7 @@ def run_benchmark(file_count: int = 500) -> dict[str, float | int]:
             replay_speedup = exec_wall_ms / replay_wall_ms if replay_wall_ms > 0 else 0.0
 
             print(
-                f"Waymark v1.0 Benchmark — {file_count} files "
+                f"Waymark v1.3 Benchmark — {file_count} files "
                 f"({platform.system()} {platform.release()}, Python {platform.python_version()})\n"
             )
             print("| Benchmark | Workload | Elapsed (ms) | Details / Speedup |")
@@ -151,5 +152,95 @@ def run_benchmark(file_count: int = 500) -> dict[str, float | int]:
             }
 
 
+def run_53k_benchmark() -> dict[str, float | int]:
+    """Benchmark warm `checkpoint` and `exec` latency on a 53,400-file workspace."""
+    total_files = 53_400
+    tracked_count = 3_400
+    ignored_count = total_files - tracked_count
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        workspace = Path(tmp_dir)
+        tracked_files = _populate_synthetic_workspace(workspace, file_count=tracked_count)
+
+        # Populate 50,000 generated/build/cache files under built-in & nested-.gitignore dirs
+        (workspace / "bench").mkdir(parents=True, exist_ok=True)
+        (workspace / "bench" / ".gitignore").write_text("secret_out/\n", encoding="utf-8")
+        ignored_roots = [
+            workspace / "build" / "generated",
+            workspace / ".gradle" / "caches",
+            workspace / "bench" / "secret_out",
+        ]
+        per_root = ignored_count // len(ignored_roots)
+        rem = ignored_count % len(ignored_roots)
+        for r_idx, i_root in enumerate(ignored_roots):
+            n_here = per_root + (1 if r_idx < rem else 0)
+            subdirs = 25
+            for k in range(n_here):
+                sub = i_root / f"d_{k % subdirs:02d}"
+                sub.mkdir(parents=True, exist_ok=True)
+                (sub / f"art_{k:05d}.bin").write_bytes(b"x")
+
+        with WaymarkEngine(workspace) as engine:
+            t_cold = time.perf_counter()
+            init_res = engine.init()
+            cold_ms = (time.perf_counter() - t_cold) * 1000.0
+
+            # Warm 0-change checkpoint (avg of 3)
+            clean_times: list[float] = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                engine.checkpoint(label="warm-clean")
+                clean_times.append((time.perf_counter() - t0) * 1000.0)
+            warm_clean_ms = sum(clean_times) / len(clean_times)
+
+            # Warm <10-file-delta checkpoint (mutate 5 files)
+            for idx in range(5):
+                tracked_files[idx].write_text(f"# mutated {idx}\n", encoding="utf-8")
+            t_delta = time.perf_counter()
+            ckpt_delta = engine.checkpoint(label="warm-5-edits")
+            warm_delta_ms = (time.perf_counter() - t_delta) * 1000.0
+
+            # Warm shell_exec modifying 3 files
+            exec_script = (
+                "import pathlib; "
+                "for i in range(5, 8): "
+                "pathlib.Path(f'src/pkg_00/module_{i:03d}.py').write_text(f'# exec {i}\\n', encoding='utf-8')"
+            )
+            t_exec = time.perf_counter()
+            exec_res = engine.shell_exec(f'"{sys.executable}" -c "{exec_script}"')
+            warm_exec_ms = (time.perf_counter() - t_exec) * 1000.0
+
+            print(
+                f"Waymark v1.3 53,400-File Benchmark "
+                f"(tracked={init_res['total_files']}, ignored={ignored_count}, "
+                f"{platform.system()} {platform.release()}, Python {platform.python_version()})\n"
+            )
+            print(f"  cold init:            {cold_ms:.2f} ms")
+            print(f"  warm clean ckpt:      {warm_clean_ms:.2f} ms")
+            print(f"  warm 5-edit ckpt:     {warm_delta_ms:.2f} ms (node #{ckpt_delta['node_id']})")
+            print(f"  warm 3-edit exec:     {warm_exec_ms:.2f} ms (reported={exec_res['duration_ms']} ms)")
+
+            return {
+                "total_files": total_files,
+                "tracked_files": init_res["total_files"],
+                "ignored_files": ignored_count,
+                "cold_ms": cold_ms,
+                "warm_clean_ms": warm_clean_ms,
+                "warm_delta_ms": warm_delta_ms,
+                "warm_exec_ms": warm_exec_ms,
+            }
+
+
 if __name__ == "__main__":
-    run_benchmark()
+    parser = argparse.ArgumentParser(description="Run Waymark snapshot benchmarks.")
+    parser.add_argument(
+        "--53k",
+        dest="scale_53k",
+        action="store_true",
+        help="Run the 53,400-file warm checkpoint & exec benchmark.",
+    )
+    ns = parser.parse_args()
+    if ns.scale_53k:
+        run_53k_benchmark()
+    else:
+        run_benchmark()

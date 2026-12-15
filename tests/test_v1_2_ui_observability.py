@@ -85,9 +85,10 @@ class TestV12EventLogNdjsonAndMetrics(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
 
     def test_version_and_packaging_metadata(self) -> None:
-        self.assertEqual(__version__, "1.2.0")
+        parts = tuple(int(p) for p in __version__.split("."))
+        self.assertGreaterEqual(parts, (1, 2, 0))
         pyproject = (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.2.0"', pyproject)
+        self.assertIn(f'version = "{__version__}"', pyproject)
         self.assertIn('static/*.html', pyproject)
 
         html = load_dashboard_html()

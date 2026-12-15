@@ -1,4 +1,4 @@
-"""Zero-dependency localhost HTTP + SSE dashboard server for Waymark v1.2."""
+"""Zero-dependency localhost HTTP + SSE dashboard server for Waymark v1.3."""
 
 from __future__ import annotations
 
@@ -58,6 +58,13 @@ def _plain_node_summary(node: dict[str, Any]) -> str:
     if tool == "fs_delete":
         path = args.get("path", out.get("path", ""))
         return f"Deleted {path}" if exit_code == 0 else f"Failed delete: {path}"
+    if tool == "waymark_batch_edit":
+        count = len(args.get("edits") or [])
+        return (
+            f"Batch edited {out.get('files_modified', count)} file(s)"
+            if exit_code == 0
+            else f"Failed batch edit: {out.get('error', '')}"
+        )
     if tool == "shell_exec":
         cmd = str(args.get("command", out.get("command", ""))).strip()
         short = (cmd[:52] + "...") if len(cmd) > 55 else cmd

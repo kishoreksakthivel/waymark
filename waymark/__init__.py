@@ -20,7 +20,7 @@ from waymark.merkle import (
 from waymark.policy import CapabilityPolicy, PolicyRule, PolicyViolationError
 from waymark.slicer import SpoolResult, read_cas_slice, spool_output
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "__version__",

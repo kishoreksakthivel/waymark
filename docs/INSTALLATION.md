@@ -1,4 +1,4 @@
-# `waymark` v1.2.0 Installation & Setup Guide
+# `waymark` v1.3.0 Installation & Setup Guide
 
 `waymark` is a local-first execution sandbox, time-travel debugger, token-saving layer, and GitUp-style localhost UI for AI coding agents.
 
@@ -29,7 +29,7 @@ uv venv .venv --python 3.11 --seed
 uv pip install --no-build-isolation --no-deps -e .
 
 waymark --version
-# waymark 1.2.0
+# waymark 1.3.0
 ```
 
 #### Option B: Using Standard `venv` + `pip`
@@ -43,7 +43,7 @@ python -m venv .venv
 python -m pip install --no-build-isolation --no-deps -e .
 
 waymark --version
-# waymark 1.2.0
+# waymark 1.3.0
 ```
 
 > **PowerShell Execution Policy Note:** If `.\.venv\Scripts\Activate.ps1` is blocked, allow local scripts for your user once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, or invoke `.\.venv\Scripts\waymark.exe --version` directly without activating.
@@ -78,7 +78,7 @@ source .venv/bin/activate
 uv pip install --no-build-isolation --no-deps -e .
 
 waymark --version
-# waymark 1.2.0
+# waymark 1.3.0
 ```
 
 #### Option B: Using Standard `venv` + `pip`
@@ -92,7 +92,7 @@ source .venv/bin/activate
 python -m pip install --no-build-isolation --no-deps -e .
 
 waymark --version
-# waymark 1.2.0
+# waymark 1.3.0
 ```
 
 ---
@@ -110,7 +110,7 @@ source .venv/bin/activate
 uv pip install --no-build-isolation --no-deps -e .
 
 waymark --version
-# waymark 1.2.0
+# waymark 1.3.0
 ```
 
 #### Option B: Using Standard `venv` + `pip`
@@ -124,7 +124,7 @@ source .venv/bin/activate
 python -m pip install --no-build-isolation --no-deps -e .
 
 waymark --version
-# waymark 1.2.0
+# waymark 1.3.0
 ```
 
 > **Running Without Installing:** You can also run `waymark` from the repository root without an editable install using `PYTHONPATH=. python -m waymark --version`.
@@ -160,7 +160,7 @@ Keep local execution DAG state and CAS blobs out of Git history by adding `.waym
 .waymark/
 ```
 
-*(Note: `waymark` always hard-ignores `.git/` and `.waymark/` internally regardless of `.waymarkignore` rules.)*
+*(Note: `waymark` always applies built-in exclusions for `.git/`, `.waymark/`, `build/`, and `.gradle/` alongside `.waymarkignore` and nested `.gitignore` files.)*
 
 ---
 
@@ -249,14 +249,14 @@ Config file locations:
 }
 ```
 
-### Exposed MCP Tools (12 Tools)
+### Exposed MCP Tools (16 Tools)
 
 | Category | Tools | Purpose |
 | :--- | :--- | :--- |
-| **Sandboxed Filesystem** | `waymark_read`, `waymark_write`, `waymark_patch`, `waymark_delete` | Policy-checked UTF-8 file operations recorded in the DAG with `0ms` replay and Merkle deltas. |
-| **Sandboxed Shell** | `waymark_exec` | Runs commands allowed by `.waymark/policy.json`, captures indirect file deltas, and supports `deterministic: true` replay. |
-| **Time-Travel & Inspection** | `waymark_checkpoint`, `waymark_checkout`, `waymark_diff`, `waymark_log` | Create labeled snapshots, rewind/fork branches, diff any two nodes, and inspect DAG history. |
-| **Token Saving & Telemetry** | `waymark_read_slice`, `waymark_diff_since`, `waymark_stats` | Paginate spooled CAS blobs line-by-line, inspect cumulative workspace diffs, and read `token_ledger` savings. |
+| **Sandboxed Filesystem & Batch** | `waymark_read`, `waymark_write`, `waymark_patch`, `waymark_batch_edit`, `waymark_delete` | Policy-checked UTF-8 file operations (including atomic multi-file batches) recorded in the DAG with `0ms` replay and Merkle deltas. |
+| **Workspace Search & Shell** | `waymark_find`, `waymark_grep`, `waymark_exec` | Non-ignored glob/regex search skipping binary/oversized/denied files, plus policy-checked commands with `tail_lines`/`grep_pattern` shaping and `deterministic: true` replay. |
+| **Time-Travel & Inspection** | `waymark_checkpoint`, `waymark_checkout`, `waymark_diff`, `waymark_log` | Create labeled snapshots, rewind/fork branches, diff nodes, and inspect compact (or `verbose: true` / `node_id`) DAG history. |
+| **Token Saving & Config** | `waymark_read_slice`, `waymark_diff_since`, `waymark_stats`, `waymark_config` | Paginate spooled CAS blobs, inspect cumulative workspace diffs, read `token_ledger` savings, and inspect read-only runtime config. |
 
 ---
 
@@ -316,7 +316,7 @@ Customize allowed paths, executable command prefixes, and per-tool/per-command o
 }
 ```
 
-Per-rule and `tool_rules.*.max_output_chars` settings override `.waymark/config.json`'s `output_spool_chars`. See [USER_GUIDE.md](USER_GUIDE.md) for additional policy recipes.
+Per-rule and `tool_rules.*.max_output_chars` settings override `.waymark/config.json`'s `output_spool_chars`. Optional `auto_checkpoint_regex` and `rewind_on_nonzero` keys automatically snapshot before matching commands and rewind on non-zero exit. See [USER_GUIDE.md](USER_GUIDE.md) for additional policy recipes.
 
 ---
 

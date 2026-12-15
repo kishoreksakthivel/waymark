@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import difflib
+import fnmatch
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -17,8 +19,10 @@ from waymark.config import WaymarkConfig
 from waymark.dag import ExecutionDAG
 from waymark.merkle import (
     _HARD_IGNORED_NAMES,
+    BUILTIN_DEFAULT_IGNORES,
     DEFAULT_MAX_FILE_SIZE_BYTES,
     WorkspaceMerkle,
+    _glob_to_regex,
     format_tree_diff,
     sqlite_tx,
 )
@@ -158,6 +162,11 @@ def _summarize_tool_event(
         if exit_code != 0:
             return f"Failed to patch {path}: {payload.get('error', 'error')}"[:240]
         return f"Patched {path} ({payload.get('replacements', 0)} replacements)"[:240]
+    if tool_name == "waymark_batch_edit":
+        count = len(args.get("edits") or [])
+        if exit_code != 0:
+            return f"Failed batch edit ({count} edits): {payload.get('error', 'error')}"[:240]
+        return f"Batch edited {payload.get('files_modified', count)} file(s) ({count} ops)"[:240]
     if tool_name == "fs_delete":
         path = str(args.get("path", payload.get("path", "")))
         if exit_code != 0:
@@ -213,6 +222,13 @@ class WaymarkEngine:
             if policy is not None
             else CapabilityPolicy.from_workspace(self.workspace_root, auto_create=False)
         )
+        self.merkle.set_policy_hash(self._compute_policy_hash())
+
+    def _compute_policy_hash(self) -> str:
+        serialized = json.dumps(
+            self.policy.to_dict(), sort_keys=True, separators=(",", ":")
+        )
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
     def close(self) -> None:
         """Close owned storage connections."""
@@ -230,6 +246,7 @@ class WaymarkEngine:
         self.policy = CapabilityPolicy.from_workspace(
             self.workspace_root, auto_create=False
         )
+        self.merkle.set_policy_hash(self._compute_policy_hash())
         return self.policy
 
     def get_config(self) -> WaymarkConfig:
@@ -848,10 +865,37 @@ class WaymarkEngine:
         else:
             delta_text = hit_out.get("workspace_delta")
             orig_raw_chars = (
-                len(str(delta_text)) if delta_text is not None else len(hit["output_json"])
+                len(str(delta_text))
+                if delta_text is not None
+                else len(json.dumps(hit_out, separators=(",", ":")))
             )
 
-        if already_on_branch and cfg.replay_dedup_mode == "reference" and not expand:
+        bypass_replay_ref = False
+        if (
+            tool_name == "shell_exec"
+            and already_on_branch
+            and cfg.replay_dedup_mode == "reference"
+            and not expand
+        ):
+            preview_pointer, _ = format_replay_hit_pointer(
+                checkpoint_id=hit["node_id"],
+                raw_chars=orig_raw_chars,
+                status="unchanged",
+            )
+            pointer_bytes_len = len(preview_pointer.encode("utf-8"))
+            if not hit_out.get("spooled"):
+                raw_io_bytes = len(str(hit_out.get("stdout", "")).encode("utf-8")) + len(
+                    str(hit_out.get("stderr", "")).encode("utf-8")
+                )
+                if raw_io_bytes < pointer_bytes_len:
+                    bypass_replay_ref = True
+
+        if (
+            already_on_branch
+            and cfg.replay_dedup_mode == "reference"
+            and not expand
+            and not bypass_replay_ref
+        ):
             pointer, _ = format_replay_hit_pointer(
                 checkpoint_id=hit["node_id"],
                 raw_chars=orig_raw_chars,
@@ -1377,6 +1421,28 @@ class WaymarkEngine:
             started_at=t0,
         )
 
+    @staticmethod
+    def _apply_patch_text(
+        original: str, search: str, replace: str
+    ) -> tuple[str | None, int]:
+        """Apply exact search-and-replace with LF fallback on CRLF files; return `(updated, count)`."""
+        occurrences = original.count(search)
+        if occurrences > 0:
+            return original.replace(search, replace), occurrences
+
+        orig_norm = original.replace("\r\n", "\n")
+        search_norm = search.replace("\r\n", "\n")
+        occurrences = orig_norm.count(search_norm)
+        if occurrences > 0:
+            crlf_count = original.count("\r\n")
+            lf_only_count = original.count("\n") - crlf_count
+            replace_norm = replace.replace("\r\n", "\n")
+            updated_norm = orig_norm.replace(search_norm, replace_norm)
+            if crlf_count > 0 and crlf_count >= lf_only_count:
+                return updated_norm.replace("\n", "\r\n"), occurrences
+            return updated_norm, occurrences
+        return None, 0
+
     def fs_patch(
         self, path: str, search: str, replace: str, *, expand: bool = False
     ) -> dict[str, Any]:
@@ -1466,47 +1532,32 @@ class WaymarkEngine:
                 started_at=t0,
             )
 
-        occurrences = original.count(search)
-        if occurrences > 0:
-            updated = original.replace(search, replace)
-        else:
-            orig_norm = original.replace("\r\n", "\n")
-            search_norm = search.replace("\r\n", "\n")
-            occurrences = orig_norm.count(search_norm)
-            if occurrences > 0:
-                crlf_count = original.count("\r\n")
-                lf_only_count = original.count("\n") - crlf_count
-                replace_norm = replace.replace("\r\n", "\n")
-                updated_norm = orig_norm.replace(search_norm, replace_norm)
-                if crlf_count > 0 and crlf_count >= lf_only_count:
-                    updated = updated_norm.replace("\n", "\r\n")
-                else:
-                    updated = updated_norm
-            else:
-                pre_tree_hash = self._ensure_pre_tree_hash()
-                snippet = self._closest_patch_match_snippet(original, search)
-                err_msg = f"Search text not found in {rel_posix}"
-                if snippet:
-                    err_msg = f"{err_msg}\nClosest match:\n{snippet}"
-                payload = {
-                    "ok": False,
-                    "exit_code": 1,
-                    "path": rel_posix,
-                    "replacements": 0,
-                    "error": err_msg,
-                }
-                return self._record_result(
-                    tool_name="fs_patch",
-                    args_json=args_json,
-                    args_hash=args_hash,
-                    pre_tree_hash=pre_tree_hash,
-                    post_tree_hash=pre_tree_hash,
-                    output_payload=payload,
-                    exit_code=1,
-                    effect_kind="direct_write",
-                    is_deterministic=True,
-                    started_at=t0,
-                )
+        updated, occurrences = self._apply_patch_text(original, search, replace)
+        if updated is None:
+            pre_tree_hash = self._ensure_pre_tree_hash()
+            snippet = self._closest_patch_match_snippet(original, search)
+            err_msg = f"Search text not found in {rel_posix}"
+            if snippet:
+                err_msg = f"{err_msg}\nClosest match:\n{snippet}"
+            payload = {
+                "ok": False,
+                "exit_code": 1,
+                "path": rel_posix,
+                "replacements": 0,
+                "error": err_msg,
+            }
+            return self._record_result(
+                tool_name="fs_patch",
+                args_json=args_json,
+                args_hash=args_hash,
+                pre_tree_hash=pre_tree_hash,
+                post_tree_hash=pre_tree_hash,
+                output_payload=payload,
+                exit_code=1,
+                effect_kind="direct_write",
+                is_deterministic=True,
+                started_at=t0,
+            )
 
         pre_tree_hash = self._ensure_pre_tree_hash()
         replayed = self._try_replay(
@@ -1546,6 +1597,470 @@ class WaymarkEngine:
             config=cfg,
             started_at=t0,
         )
+
+    def batch_edit(
+        self, edits: list[dict[str, Any]], *, expand: bool = False
+    ) -> dict[str, Any]:
+        """Atomically apply multiple `write`/`patch` edits after full in-memory pre-validation."""
+        if not isinstance(edits, list) or not edits:
+            raise ValueError("'edits' must be a non-empty list of edit operations")
+
+        normalized_edits: list[dict[str, Any]] = []
+        resolved_map: dict[str, Path] = {}
+        for idx, raw_edit in enumerate(edits):
+            if not isinstance(raw_edit, dict):
+                raise ValueError(f"Edit at index {idx} must be an object")
+            raw_path = raw_edit.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ValueError(f"Edit at index {idx} is missing a valid 'path'")
+
+            op_raw = raw_edit.get("op", raw_edit.get("action", raw_edit.get("type")))
+            if op_raw is None:
+                if "content" in raw_edit and "search" not in raw_edit:
+                    op = "write"
+                elif "search" in raw_edit and "replace" in raw_edit and "content" not in raw_edit:
+                    op = "patch"
+                else:
+                    raise ValueError(f"Edit at index {idx} must specify 'op' ('write' or 'patch')")
+            elif isinstance(op_raw, str) and op_raw.strip().lower() in ("write", "patch"):
+                op = op_raw.strip().lower()
+            else:
+                raise ValueError(
+                    f"Edit at index {idx} has invalid op {op_raw!r}; expected 'write' or 'patch'"
+                )
+
+            resolved_path, rel_posix = self._check_policy_write(
+                raw_path, tool_name="waymark_batch_edit"
+            )
+            resolved_map[rel_posix] = resolved_path
+
+            if op == "write":
+                content = raw_edit.get("content")
+                if not isinstance(content, str):
+                    raise ValueError(f"Write edit at index {idx} ({rel_posix}) requires string 'content'")
+                normalized_edits.append({"op": "write", "path": rel_posix, "content": content})
+            else:
+                search = raw_edit.get("search")
+                replace = raw_edit.get("replace")
+                if not isinstance(search, str) or not isinstance(replace, str):
+                    raise ValueError(
+                        f"Patch edit at index {idx} ({rel_posix}) requires string 'search' and 'replace'"
+                    )
+                normalized_edits.append(
+                    {"op": "patch", "path": rel_posix, "search": search, "replace": replace}
+                )
+
+        args_json, args_hash = canonicalize_args({"edits": normalized_edits})
+        effective_spool_chars, cfg = self._effective_spool_chars(tool_name="waymark_batch_edit")
+        t0 = time.perf_counter()
+        pre_tree_hash = self._ensure_pre_tree_hash()
+
+        def _fail_batch(err_msg: str, *, failed_path: str | None = None, edit_index: int | None = None) -> dict[str, Any]:
+            err_payload: dict[str, Any] = {
+                "ok": False,
+                "exit_code": 1,
+                "error": err_msg,
+                "edits_applied": 0,
+                "files_modified": 0,
+                "rolled_back": True,
+            }
+            if failed_path is not None:
+                err_payload["failed_path"] = failed_path
+            if edit_index is not None:
+                err_payload["failed_index"] = edit_index
+            return self._record_result(
+                tool_name="waymark_batch_edit",
+                args_json=args_json,
+                args_hash=args_hash,
+                pre_tree_hash=pre_tree_hash,
+                post_tree_hash=pre_tree_hash,
+                output_payload=err_payload,
+                exit_code=1,
+                effect_kind="direct_write",
+                is_deterministic=True,
+                started_at=t0,
+            )
+
+        # Pre-validate all operations in memory before mutating any file on disk.
+        virtual_texts: dict[str, str] = {}
+        pre_bytes_map: dict[str, bytes | None] = {}
+        touched_order: list[str] = []
+        total_replacements = 0
+        per_file_stats: dict[str, dict[str, Any]] = {}
+
+        for idx, edit in enumerate(normalized_edits):
+            rel_posix = edit["path"]
+            resolved_path = resolved_map[rel_posix]
+            if resolved_path.is_dir():
+                return _fail_batch(
+                    f"Target path is a directory: {rel_posix}",
+                    failed_path=rel_posix,
+                    edit_index=idx,
+                )
+
+            if rel_posix not in pre_bytes_map:
+                if resolved_path.is_file():
+                    pre_bytes_map[rel_posix] = resolved_path.read_bytes()
+                else:
+                    pre_bytes_map[rel_posix] = None
+                touched_order.append(rel_posix)
+
+            if edit["op"] == "write":
+                virtual_texts[rel_posix] = edit["content"]
+                st = per_file_stats.setdefault(rel_posix, {"path": rel_posix, "ops": []})
+                st["ops"].append("write")
+            else:
+                if not edit["search"]:
+                    return _fail_batch(
+                        f"search text must not be empty in {rel_posix}",
+                        failed_path=rel_posix,
+                        edit_index=idx,
+                    )
+                if rel_posix not in virtual_texts:
+                    raw_b = pre_bytes_map[rel_posix]
+                    if raw_b is None:
+                        err_msg = f"File not found: {rel_posix}"
+                        suggestions = self._find_subpath_suggestions(rel_posix)
+                        if suggestions:
+                            hint = suggestions[0] if len(suggestions) == 1 else ", ".join(suggestions)
+                            err_msg = f"{err_msg}. Did you mean {hint}?"
+                        return _fail_batch(err_msg, failed_path=rel_posix, edit_index=idx)
+                    try:
+                        if b"\x00" in raw_b:
+                            raise UnicodeDecodeError("utf-8", raw_b, 0, 1, "NUL byte present")
+                        virtual_texts[rel_posix] = raw_b.decode("utf-8")
+                    except UnicodeDecodeError:
+                        return _fail_batch(
+                            f"File is not valid UTF-8 text: {rel_posix}",
+                            failed_path=rel_posix,
+                            edit_index=idx,
+                        )
+                current_text = virtual_texts[rel_posix]
+                updated_text, occ = self._apply_patch_text(
+                    current_text, edit["search"], edit["replace"]
+                )
+                if updated_text is None:
+                    snippet = self._closest_patch_match_snippet(current_text, edit["search"])
+                    err_msg = f"Search text not found in {rel_posix}"
+                    if snippet:
+                        err_msg = f"{err_msg}\nClosest match:\n{snippet}"
+                    return _fail_batch(err_msg, failed_path=rel_posix, edit_index=idx)
+                virtual_texts[rel_posix] = updated_text
+                total_replacements += occ
+                st = per_file_stats.setdefault(rel_posix, {"path": rel_posix, "ops": []})
+                st["ops"].append("patch")
+                st["replacements"] = st.get("replacements", 0) + occ
+
+        replayed = self._try_replay(
+            tool_name="waymark_batch_edit",
+            args_json=args_json,
+            args_hash=args_hash,
+            pre_tree_hash=pre_tree_hash,
+            effect_kind="direct_write",
+            expand=expand,
+            config=cfg,
+        )
+        if replayed is not None:
+            return replayed
+
+        post_bytes_map: dict[str, bytes] = {
+            rel_posix: virtual_texts[rel_posix].encode("utf-8")
+            for rel_posix in touched_order
+        }
+        written_rollback: list[tuple[Path, bytes | None]] = []
+        try:
+            for rel_posix in touched_order:
+                dest = resolved_map[rel_posix]
+                written_rollback.append((dest, pre_bytes_map[rel_posix]))
+                atomic_write_bytes(dest, post_bytes_map[rel_posix])
+        except BaseException:
+            for dest, orig_b in reversed(written_rollback):
+                if orig_b is None:
+                    safe_unlink(dest)
+                else:
+                    atomic_write_bytes(dest, orig_b)
+            raise
+
+        post_tree_hash = self.merkle.snapshot_paths(
+            touched_order, base_tree_hash=pre_tree_hash
+        )
+
+        # Compute compact combined delta directly from in-memory pre/post bytes
+        added_paths: list[str] = []
+        modified_paths: list[str] = []
+        diff_chunks: list[str] = []
+        for rel_posix in touched_order:
+            pre_b = pre_bytes_map[rel_posix]
+            post_b = post_bytes_map[rel_posix]
+            if pre_b == post_b:
+                continue
+            if pre_b is None:
+                added_paths.append(rel_posix)
+            else:
+                modified_paths.append(rel_posix)
+            lines_a = self._decode_text_lines_for_diff(pre_b)
+            lines_b = self._decode_text_lines_for_diff(post_b)
+            if lines_a is not None and lines_b is not None:
+                patch_str = "\n".join(
+                    difflib.unified_diff(
+                        lines_a,
+                        lines_b,
+                        fromfile="/dev/null" if pre_b is None else f"a/{rel_posix}",
+                        tofile=f"b/{rel_posix}",
+                        n=1,
+                        lineterm="",
+                    )
+                )
+                if patch_str:
+                    diff_chunks.append(patch_str)
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "exit_code": 0,
+            "edits_applied": len(normalized_edits),
+            "files_modified": len(touched_order),
+            "paths": list(touched_order),
+            "replacements": total_replacements,
+            "bytes_written": sum(len(b) for b in post_bytes_map.values()),
+        }
+        mech = "passthrough"
+        raw_chars: int | None = None
+        emitted_chars: int | None = None
+        if pre_tree_hash != post_tree_hash:
+            header = (
+                f"[waymark:workspace_delta added={len(added_paths)} "
+                f"modified={len(modified_paths)} removed=0]"
+            )
+            raw_delta = "\n".join([header, *diff_chunks]) if diff_chunks else header
+            spool_res = spool_output(
+                raw_delta,
+                self.merkle.cas,
+                effective_spool_chars=effective_spool_chars,
+                exit_code=0,
+                config=cfg,
+            )
+            payload["workspace_delta"] = spool_res.text
+            if spool_res.blob_hash is not None:
+                payload["delta_blob_hash"] = spool_res.blob_hash
+                payload["raw_chars"] = spool_res.raw_chars
+                payload["emitted_chars"] = spool_res.emitted_chars
+                mech = "cas_spool"
+            else:
+                mech = "merkle_diff"
+            raw_chars = spool_res.raw_chars
+            emitted_chars = spool_res.emitted_chars
+
+        return self._record_result(
+            tool_name="waymark_batch_edit",
+            args_json=args_json,
+            args_hash=args_hash,
+            pre_tree_hash=pre_tree_hash,
+            post_tree_hash=post_tree_hash,
+            output_payload=payload,
+            exit_code=0,
+            effect_kind="direct_write",
+            is_deterministic=True,
+            started_at=t0,
+            ledger_mechanism=mech,
+            ledger_raw_chars=raw_chars,
+            ledger_emitted_chars=emitted_chars,
+            config=cfg,
+        )
+
+    def get_runtime_config(self) -> dict[str, Any]:
+        """Return safe read-only runtime configuration without exposing `.waymark/policy.json`."""
+        cfg = self.get_config()
+        effective_spool = (
+            self.policy.max_output_chars
+            if self.policy.max_output_chars is not None
+            else cfg.output_spool_chars
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "effective_root": str(self.workspace_root.resolve()),
+            "allow_exec_prefixes": list(self.policy.allow_exec),
+            "default_ignores": list(BUILTIN_DEFAULT_IGNORES),
+            "honor_gitignore": True,
+            "max_file_bytes": int(self.merkle.max_file_size_bytes),
+            "spool_threshold_chars": int(effective_spool),
+        }
+        if self.policy.auto_checkpoint_regex is not None or self.policy.rewind_on_nonzero:
+            payload["auto_checkpoint_rules"] = {
+                "auto_checkpoint_regex": self.policy.auto_checkpoint_regex,
+                "rewind_on_nonzero": self.policy.rewind_on_nonzero,
+            }
+        return payload
+
+    @staticmethod
+    def _compile_path_glob_matcher(glob_pattern: str) -> Any:
+        norm = glob_pattern.strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/")
+        if not norm:
+            raise ValueError("glob pattern must not be empty")
+        if "/" not in norm and "**" not in norm:
+            return lambda rel_posix: fnmatch.fnmatchcase(rel_posix.rsplit("/", 1)[-1], norm)
+        compiled = _glob_to_regex(norm)
+        return lambda rel_posix: compiled.match(rel_posix) is not None
+
+    def find_files(self, glob_pattern: str, *, max_results: int = 100) -> dict[str, Any]:
+        """Find non-ignored, policy-readable files matching *glob_pattern*."""
+        max_res = int(max_results)
+        if max_res < 1:
+            raise ValueError("max_results must be >= 1")
+        matches_glob = self._compile_path_glob_matcher(glob_pattern)
+        t0 = time.perf_counter()
+
+        all_matches: list[str] = []
+        for rel_posix, _entry in self.merkle.iter_non_ignored_files():
+            if not self.policy.is_read_allowed_rel(rel_posix):
+                continue
+            if matches_glob(rel_posix):
+                all_matches.append(rel_posix)
+
+        all_matches.sort()
+        limited = all_matches[:max_res]
+        truncated = len(all_matches) > max_res
+        duration_ms = int(round((time.perf_counter() - t0) * 1000))
+        self._record_event(
+            branch=self.dag.get_active_branch(),
+            checkpoint_id=None,
+            tool_name="waymark_find",
+            event_type="tool_exec",
+            duration_ms=duration_ms,
+            exit_code=0,
+            policy_verdict="allow",
+            summary=f"Found {len(all_matches)} match(es) for {glob_pattern}"[:240],
+        )
+        return {
+            "ok": True,
+            "glob_pattern": glob_pattern,
+            "matches": limited,
+            "count": len(limited),
+            "total_matches": len(all_matches),
+            "truncated": truncated,
+        }
+
+    def grep_files(
+        self,
+        pattern: str,
+        *,
+        glob_filter: str | None = None,
+        max_matches: int = 50,
+        context_lines: int = 0,
+    ) -> dict[str, Any]:
+        """Regex-search non-ignored UTF-8 text files and return `path:line_number:line_text`."""
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError("pattern must be a non-empty string")
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern {pattern!r}: {exc}") from exc
+
+        max_m = int(max_matches)
+        ctx_n = int(context_lines)
+        if max_m < 1:
+            raise ValueError("max_matches must be >= 1")
+        if ctx_n < 0:
+            raise ValueError("context_lines must be >= 0")
+
+        glob_matcher = (
+            self._compile_path_glob_matcher(glob_filter)
+            if glob_filter is not None and glob_filter.strip()
+            else None
+        )
+
+        t0 = time.perf_counter()
+        entries = self.merkle.iter_non_ignored_files()
+        entries.sort(key=lambda item: item[0])
+
+        match_lines: list[str] = []
+        rendered_lines: list[str] = []
+        files_searched = 0
+        skipped_binary = 0
+        skipped_oversized = 0
+        truncated = False
+
+        for rel_posix, entry in entries:
+            if glob_matcher is not None and not glob_matcher(rel_posix):
+                continue
+            if not self.policy.is_read_allowed_rel(rel_posix):
+                continue
+
+            st = entry.stat(follow_symlinks=False)
+            if int(st.st_size) > self.merkle.max_file_size_bytes:
+                skipped_oversized += 1
+                continue
+
+            try:
+                raw_bytes = Path(entry.path).read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw_bytes:
+                skipped_binary += 1
+                continue
+            try:
+                text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                skipped_binary += 1
+                continue
+
+            files_searched += 1
+            lines = text.splitlines()
+            file_match_indices: list[int] = []
+            for idx, line_text in enumerate(lines):
+                if regex.search(line_text):
+                    if len(match_lines) >= max_m:
+                        truncated = True
+                        break
+                    match_lines.append(f"{rel_posix}:{idx + 1}:{line_text}")
+                    file_match_indices.append(idx)
+
+            if file_match_indices and ctx_n > 0:
+                total_l = len(lines)
+                win_indices: set[int] = set()
+                for m_idx in file_match_indices:
+                    lo = max(0, m_idx - ctx_n)
+                    hi = min(total_l, m_idx + ctx_n + 1)
+                    win_indices.update(range(lo, hi))
+                sorted_idx = sorted(win_indices)
+                prev_idx: int | None = None
+                for w_idx in sorted_idx:
+                    if prev_idx is not None and w_idx > prev_idx + 1:
+                        rendered_lines.append("--")
+                    rendered_lines.append(f"{rel_posix}:{w_idx + 1}:{lines[w_idx]}")
+                    prev_idx = w_idx
+
+            if truncated:
+                break
+
+        output_text = (
+            "\n".join(rendered_lines) if ctx_n > 0 else "\n".join(match_lines)
+        )
+        duration_ms = int(round((time.perf_counter() - t0) * 1000))
+        self._record_event(
+            branch=self.dag.get_active_branch(),
+            checkpoint_id=None,
+            tool_name="waymark_grep",
+            event_type="tool_exec",
+            duration_ms=duration_ms,
+            exit_code=0,
+            policy_verdict="allow",
+            summary=f"Grep {pattern!r} matched {len(match_lines)} line(s) across {files_searched} file(s)"[:240],
+        )
+        return {
+            "ok": True,
+            "pattern": pattern,
+            "glob_filter": glob_filter,
+            "matches": match_lines,
+            "output": output_text,
+            "match_count": len(match_lines),
+            "files_searched": files_searched,
+            "skipped_binary": skipped_binary,
+            "skipped_oversized": skipped_oversized,
+            "truncated": truncated,
+        }
 
     def fs_delete(self, path: str, *, expand: bool = False) -> dict[str, Any]:
         """Delete a single file inside the workspace and record the post-tree snapshot."""
@@ -1658,6 +2173,27 @@ class WaymarkEngine:
             started_at=t0,
         )
 
+    @staticmethod
+    def _shape_exec_stream(
+        raw_text: str,
+        *,
+        grep_regex: re.Pattern[str] | None,
+        tail_lines: int | None,
+    ) -> str:
+        """Apply optional regex grep and tail-line shaping to an exec output stream."""
+        if not raw_text:
+            return raw_text
+        had_trailing_nl = raw_text.endswith("\n")
+        lines = raw_text.splitlines()
+        if grep_regex is not None:
+            lines = [ln for ln in lines if grep_regex.search(ln)]
+        if tail_lines is not None and len(lines) > tail_lines:
+            lines = lines[-tail_lines:]
+        if not lines:
+            return ""
+        joined = "\n".join(lines)
+        return f"{joined}\n" if had_trailing_nl else joined
+
     def shell_exec(
         self,
         command: str,
@@ -1665,6 +2201,8 @@ class WaymarkEngine:
         deterministic: bool = False,
         *,
         expand: bool = False,
+        tail_lines: int | None = None,
+        grep_pattern: str | None = None,
     ) -> dict[str, Any]:
         """Run *command* under capability policy, capturing pre/post workspace tree deltas."""
         clean_command = self._check_policy_exec(command, tool_name="shell_exec")
@@ -1672,14 +2210,35 @@ class WaymarkEngine:
         if timeout_val <= 0:
             raise ValueError("timeout_sec must be > 0")
 
+        tail_val: int | None = None
+        if tail_lines is not None:
+            tail_val = int(tail_lines)
+            if tail_val < 1:
+                raise ValueError("tail_lines must be >= 1")
+
+        grep_regex: re.Pattern[str] | None = None
+        grep_str: str | None = None
+        if grep_pattern is not None:
+            if not isinstance(grep_pattern, str) or not grep_pattern:
+                raise ValueError("grep_pattern must be a non-empty string")
+            try:
+                grep_regex = re.compile(grep_pattern)
+            except re.error as exc:
+                raise ValueError(f"Invalid grep_pattern {grep_pattern!r}: {exc}") from exc
+            grep_str = grep_pattern
+
         is_det = bool(deterministic)
-        args_json, args_hash = canonicalize_args(
-            {
-                "command": clean_command,
-                "deterministic": is_det,
-                "timeout_sec": timeout_val,
-            }
-        )
+        canon_dict: dict[str, Any] = {
+            "command": clean_command,
+            "deterministic": is_det,
+            "timeout_sec": timeout_val,
+        }
+        if tail_val is not None:
+            canon_dict["tail_lines"] = tail_val
+        if grep_str is not None:
+            canon_dict["grep_pattern"] = grep_str
+        args_json, args_hash = canonicalize_args(canon_dict)
+
         pre_tree_hash = self.merkle.snapshot()
         effective_spool_chars, cfg = self._effective_spool_chars(
             tool_name="shell_exec", command=clean_command
@@ -1697,6 +2256,41 @@ class WaymarkEngine:
             )
             if replayed is not None:
                 return replayed
+
+        auto_checkpoint_node_id: int | None = None
+        if self.policy.should_auto_checkpoint(clean_command):
+            auto_label = f"auto:{clean_command[:60]}"
+            ckpt_args_json, ckpt_args_hash = canonicalize_args({"label": auto_label})
+            ckpt_out = {
+                "ok": True,
+                "label": auto_label,
+                "exit_code": 0,
+            }
+            with sqlite_tx(self.dag.conn):
+                auto_checkpoint_node_id = self.dag.record_node(
+                    tool_name="checkpoint",
+                    args_json=ckpt_args_json,
+                    args_hash=ckpt_args_hash,
+                    pre_tree_hash=pre_tree_hash,
+                    post_tree_hash=pre_tree_hash,
+                    output_json=json.dumps(ckpt_out, separators=(",", ":")),
+                    exit_code=0,
+                    effect_kind="checkpoint",
+                    is_deterministic=False,
+                    duration_ms=0,
+                )
+                ev_ckpt = self._build_and_record_event(
+                    branch=self.dag.get_active_branch(),
+                    checkpoint_id=str(auto_checkpoint_node_id),
+                    tool_name="checkpoint",
+                    event_type="tool_exec",
+                    duration_ms=0,
+                    exit_code=0,
+                    policy_verdict="allow",
+                    blob_hash=None,
+                    summary=f"Auto-checkpoint '{auto_label}'"[:240],
+                )
+            self._append_ndjson_event(ev_ckpt, config=cfg)
 
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
@@ -1727,16 +2321,65 @@ class WaymarkEngine:
 
         post_tree_hash = self.merkle.snapshot()
 
-        # 1. CAS Output Spooling & Error-Weighted Slicing
-        emitted_stdout = raw_stdout
-        emitted_stderr = raw_stderr
+        # 1. Exec Output Shaping & CAS Output Spooling
+        shaping_requested = (tail_val is not None) or (grep_regex is not None)
+        shaped_stdout = (
+            self._shape_exec_stream(raw_stdout, grep_regex=grep_regex, tail_lines=tail_val)
+            if shaping_requested
+            else raw_stdout
+        )
+        shaped_stderr = (
+            self._shape_exec_stream(raw_stderr, grep_regex=grep_regex, tail_lines=tail_val)
+            if shaping_requested
+            else raw_stderr
+        )
+        shaping_omitted = shaping_requested and (
+            shaped_stdout != raw_stdout or shaped_stderr != raw_stderr
+        )
+
+        emitted_stdout = shaped_stdout
+        emitted_stderr = shaped_stderr
         spooled = False
         blob_hash: str | None = None
         spooled_stream: str | None = None
         out_raw_chars = len(raw_stdout) + len(raw_stderr)
-        out_emitted_chars = out_raw_chars
+        out_emitted_chars = len(emitted_stdout) + len(emitted_stderr)
 
-        if not expand and out_raw_chars > effective_spool_chars:
+        if not expand and shaping_omitted and out_raw_chars > 0:
+            # Always keep full raw output in CAS when shaping filters out lines
+            if not raw_stderr:
+                blob_hash = self.merkle.cas.put_text(raw_stdout)
+                spooled_stream = "stdout"
+            elif not raw_stdout:
+                blob_hash = self.merkle.cas.put_text(raw_stderr)
+                spooled_stream = "stderr"
+            else:
+                combined_raw = f"--- stdout ---\n{raw_stdout}\n--- stderr ---\n{raw_stderr}"
+                blob_hash = self.merkle.cas.put_text(combined_raw)
+                spooled_stream = "combined"
+                out_raw_chars = len(combined_raw)
+            spooled = True
+            if out_emitted_chars > effective_spool_chars:
+                if len(shaped_stdout) > effective_spool_chars:
+                    s_shaped = spool_output(
+                        shaped_stdout,
+                        self.merkle.cas,
+                        effective_spool_chars=effective_spool_chars,
+                        exit_code=exit_code,
+                        config=cfg,
+                    )
+                    emitted_stdout = s_shaped.text
+                if len(shaped_stderr) > effective_spool_chars:
+                    s_shaped_err = spool_output(
+                        shaped_stderr,
+                        self.merkle.cas,
+                        effective_spool_chars=effective_spool_chars,
+                        exit_code=exit_code,
+                        config=cfg,
+                    )
+                    emitted_stderr = s_shaped_err.text
+                out_emitted_chars = len(emitted_stdout) + len(emitted_stderr)
+        elif not expand and out_raw_chars > effective_spool_chars:
             if not raw_stderr:
                 s_res = spool_output(
                     raw_stdout,
@@ -1858,6 +2501,8 @@ class WaymarkEngine:
             payload["spooled"] = True
             payload["blob_hash"] = blob_hash
             payload["spooled_stream"] = spooled_stream
+        if auto_checkpoint_node_id is not None:
+            payload["auto_checkpoint_node_id"] = auto_checkpoint_node_id
         if loop_guard_msg is not None:
             payload["loop_guard"] = loop_guard_msg
             payload["loop_guard_count"] = loop_guard_count
@@ -1877,7 +2522,7 @@ class WaymarkEngine:
         else:
             mech = "passthrough"
 
-        return self._record_result(
+        result = self._record_result(
             tool_name="shell_exec",
             args_json=args_json,
             args_hash=args_hash,
@@ -1891,7 +2536,21 @@ class WaymarkEngine:
             ledger_mechanism=mech,
             ledger_raw_chars=total_raw_chars,
             ledger_emitted_chars=total_emitted_chars,
+            config=cfg,
         )
+
+        if auto_checkpoint_node_id is not None:
+            if exit_code != 0 and self.policy.rewind_on_nonzero:
+                rewind_res = self.checkout(
+                    auto_checkpoint_node_id, base_tree_hash=post_tree_hash
+                )
+                result["rewound"] = True
+                result["rewound_to_node_id"] = auto_checkpoint_node_id
+                result["rewind_restore"] = rewind_res["restore"]
+            else:
+                result["rewound"] = False
+
+        return result
 
     def read_slice(
         self,
@@ -2041,13 +2700,19 @@ class WaymarkEngine:
         )
 
     def checkout(
-        self, checkpoint_id: str | int, branch_name: str | None = None
+        self,
+        checkpoint_id: str | int,
+        branch_name: str | None = None,
+        *,
+        base_tree_hash: str | None = None,
     ) -> dict[str, Any]:
         """Check out *checkpoint_id* under a `BEGIN IMMEDIATE` transaction and record an event."""
         node_id = parse_checkpoint_id(checkpoint_id)
         t0 = time.perf_counter()
         with sqlite_tx(self.dag.conn, immediate=True):
-            res = self.dag.checkout(node_id, branch_name=branch_name)
+            res = self.dag.checkout(
+                node_id, branch_name=branch_name, base_tree_hash=base_tree_hash
+            )
             duration_ms = int(round((time.perf_counter() - t0) * 1000))
             ev_obj = self._build_and_record_event(
                 branch=res["branch_name"],
@@ -2210,12 +2875,16 @@ class WaymarkEngine:
                 )
             elif tool == "fs_delete":
                 res = self.fs_delete(args["path"], expand=expand)
+            elif tool == "waymark_batch_edit":
+                res = self.batch_edit(args["edits"], expand=expand)
             elif tool == "shell_exec":
                 res = self.shell_exec(
                     args["command"],
                     timeout_sec=args.get("timeout_sec", 30),
                     deterministic=args.get("deterministic", False),
                     expand=expand,
+                    tail_lines=args.get("tail_lines"),
+                    grep_pattern=args.get("grep_pattern"),
                 )
             elif tool == "checkpoint":
                 res = self.checkpoint(label=args.get("label", "checkpoint"))
